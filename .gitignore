@@ -1,0 +1,89 @@
+# ---------------------------------------------------------------
+# Editor / IDE dot-folders and files
+# ---------------------------------------------------------------
+.idea/
+.vscode/
+.fleet/
+.cursor/
+.claude/
+.zed/
+.settings/
+.project
+.classpath
+.factorypath
+.history/
+*.code-workspace
+*.iml
+*.ipr
+*.iws
+*.swp
+*.swo
+*~
+.\#*
+\#*\#
+
+# ---------------------------------------------------------------
+# OS files
+# ---------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ---------------------------------------------------------------
+# Gradle / Kotlin build output and caches
+# ---------------------------------------------------------------
+.gradle/
+.kotlin/
+build/
+out/
+/captures
+.externalNativeBuild/
+.cxx/
+.navigation/
+# Keep the Gradle wrapper jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# ---------------------------------------------------------------
+# Android
+# ---------------------------------------------------------------
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+output.json
+output-metadata.json
+lint/intermediates/
+lint/generated/
+lint/outputs/
+lint/tmp/
+*.hprof
+
+# Signing keys
+*.jks
+*.keystore
+keystore.properties
+
+# Google services / Firebase config
+google-services.json
+
+# ---------------------------------------------------------------
+# Secrets / environment
+# ---------------------------------------------------------------
+.env
+.env.*
+secrets.properties
+
+# ---------------------------------------------------------------
+# Logs / temp
+# ---------------------------------------------------------------
+*.log
+*.tmp
+*.bak
