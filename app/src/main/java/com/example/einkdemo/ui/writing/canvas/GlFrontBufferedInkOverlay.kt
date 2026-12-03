@@ -3,6 +3,8 @@ package com.example.einkdemo.ui.writing.canvas
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Region
 import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.SystemClock
@@ -10,6 +12,7 @@ import android.view.SurfaceView
 import androidx.graphics.lowlatency.BufferInfo
 import androidx.graphics.lowlatency.GLFrontBufferedRenderer
 import androidx.graphics.opengl.egl.EGLManager
+import androidx.graphics.surface.SurfaceControlCompat
 import com.example.einkdemo.diagnostics.PerformanceMonitor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -52,6 +55,8 @@ class GlFrontBufferedInkOverlay(
     private var vertices = FloatArray(4096)
     private var vertexBuffer: FloatBuffer = allocate(vertices.size)
     private var vertexCount = 0
+    private val damageLock = Any()
+    private var pendingDamage: Region? = null
 
     init {
         setZOrderOnTop(true)
@@ -124,7 +129,35 @@ class GlFrontBufferedInkOverlay(
             }
             drawTriangles(p.color)
         }
+        if (FrontBufferDamage.enabled && isIdentity(transform)) {
+            FrontBufferDamage.bounds(param, bufferInfo.width, bufferInfo.height)?.let { r ->
+                // The GL buffer's row order vs view y is driver-dependent (see the ortho note above),
+                // so also mark the vertically mirrored rect: still tiny, and correct either way.
+                val mirrored = Rect(r.left, bufferInfo.height - r.bottom, r.right, bufferInfo.height - r.top)
+                synchronized(damageLock) {
+                    val region = pendingDamage ?: Region().also { pendingDamage = it }
+                    region.union(r)
+                    region.union(mirrored)
+                }
+            }
+        }
         batcher.onRendered(param, SystemClock.uptimeMillis())
+    }
+
+    override fun onFrontBufferedLayerRenderComplete(
+        frontBufferedLayerSurfaceControl: SurfaceControlCompat,
+        transaction: SurfaceControlCompat.Transaction,
+    ) {
+        val damage = synchronized(damageLock) { pendingDamage.also { pendingDamage = null } } ?: return
+        if (!FrontBufferDamage.enabled) return
+        transaction.setDamageRegion(frontBufferedLayerSurfaceControl, damage)
+        val b = damage.bounds
+        perf.onFrontBufferDamage(b.width() * b.height())
+    }
+
+    private fun isIdentity(m: FloatArray): Boolean {
+        for (i in 0 until 16) if (m[i] != (if (i % 5 == 0) 1f else 0f)) return false
+        return true
     }
 
     /** As few draw calls as possible (one per colour run). */

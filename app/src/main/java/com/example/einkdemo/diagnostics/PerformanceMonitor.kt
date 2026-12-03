@@ -135,7 +135,10 @@ class PerformanceMonitor {
         if (latSinceFlush.isNotEmpty() || tipSinceFlush.isNotEmpty()) {
             Log.i(PERF_TAG, "mode=$renderModeLabel samples=${latSinceFlush.size} sampleLat[${pctl(latSinceFlush)}] " +
                 "tipFrames=${tipSinceFlush.size} tip[${pctl(tipSinceFlush)}] worstTip=${worstTip}ms ($worstTipDetail) " +
-                "fbFrames=$frontBufferFrames fbSegs=$frontBufferSegments")
+                "fbFrames=$frontBufferFrames fbSegs=$frontBufferSegments " +
+                "damage=${if (damageFrames == 0) "full" else "${damagePixels / damageFrames}px/frame"}")
+            damageFrames = 0
+            damagePixels = 0
             latSinceFlush.clear()
             tipSinceFlush.clear()
             worstTip = 0
@@ -209,6 +212,15 @@ class PerformanceMonitor {
             worstTipDetail = "deliver=$deliver wait=$wait render=$render segs=${segments.size}"
         }
         frontBufferSegments += segments.size
+    }
+
+    /** Damage-region pixels sent with front-buffer frames since the last pen-up (0 frames = damage off). */
+    @Volatile private var damageFrames = 0
+    @Volatile private var damagePixels = 0L
+
+    fun onFrontBufferDamage(pixels: Int) {
+        damageFrames++
+        damagePixels += pixels
     }
 
     /** Latency of one live-ink frame for one event (Jetpack Ink). */

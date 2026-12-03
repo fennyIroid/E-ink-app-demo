@@ -246,6 +246,7 @@ class WritingViewModel(
     fun setFingerDrawing(enabled: Boolean) = updateSettings { it.copy(fingerDrawingEnabled = enabled) }
     fun setRenderMode(mode: RenderMode) = updateSettings { it.copy(renderMode = mode) }
     fun setFastInk(enabled: Boolean) = updateSettings { it.copy(fastInk = enabled) }
+    fun setSmallDamage(enabled: Boolean) = updateSettings { it.copy(smallDamage = enabled) }
     /** 0 turns prediction off; otherwise the horizon in ms. */
     fun setPredictionMs(ms: Int) = updateSettings {
         if (ms <= 0) it.copy(motionPrediction = false) else it.copy(motionPrediction = true, predictionMs = ms)

@@ -63,7 +63,10 @@ class StylusInputAdapter(
         }
     private val predictionEnabled: Boolean get() = predictionHorizonMs > 0
 
-    private val predictor = StrokePredictor(maxDistancePx = MAX_PREDICTION_DP * density)
+    private val predictor = StrokePredictor(
+        maxDistancePx = MAX_PREDICTION_DP * density,
+        minDistancePx = MIN_PREDICTION_DP * density,
+    )
     private val predX = FloatArray(MAX_PREDICTED)
     private val predY = FloatArray(MAX_PREDICTED)
     private var hasPrediction = false
@@ -113,7 +116,7 @@ class StylusInputAdapter(
             (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
         fill(event, index, -1)
         predictor.reset()
-        predictor.add(sample.x, sample.y, sample.uptimeMs)
+        predictor.add(sample.x, sample.y, sample.uptimeMs, sample.pressure)
         perf.onSample(sample.pressure, sample.tilt, historical = false)
         callback.onStrokeBegin(sample, eraser, toolType)
         callback.onRawEvent(event, activePointerId, RawPhase.DOWN)
@@ -133,12 +136,12 @@ class StylusInputAdapter(
         val history = event.historySize
         for (h in 0 until history) {
             fill(event, index, h)
-            predictor.add(sample.x, sample.y, sample.uptimeMs)
+            predictor.add(sample.x, sample.y, sample.uptimeMs, sample.pressure)
             perf.onSample(sample.pressure, sample.tilt, historical = true)
             callback.onStrokeSample(sample)
         }
         fill(event, index, -1)
-        predictor.add(sample.x, sample.y, sample.uptimeMs)
+        predictor.add(sample.x, sample.y, sample.uptimeMs, sample.pressure)
         perf.onSample(sample.pressure, sample.tilt, historical = false)
         callback.onStrokeSample(sample)
         perf.onMoveEvent(history + 1)
@@ -217,6 +220,11 @@ class StylusInputAdapter(
         private const val MAX_PREDICTED = 8
         /** Longest predicted tail (~6 mm on this panel), so a wrong guess stays small. */
         private const val MAX_PREDICTION_DP = 36f
+        /**
+         * Shortest tail worth drawing (~1 mm). Slow writing predicts less than this, and redrawing
+         * such a tail under the nib every frame stalls the E-Ink update there (see StrokePredictor).
+         */
+        private const val MIN_PREDICTION_DP = 6f
         /** Finger contacts larger than this are treated as a palm. */
         private const val PALM_TOUCH_MAJOR_DP = 36f
 

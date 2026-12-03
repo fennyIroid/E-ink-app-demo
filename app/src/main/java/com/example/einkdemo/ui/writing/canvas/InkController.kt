@@ -166,6 +166,7 @@ class InkController(
         input.fingerDrawingEnabled = settings.fingerDrawingEnabled
         input.predictionHorizonMs = if (settings.motionPrediction) settings.predictionMs else 0
         eink.autoFullRefreshEvery = settings.autoFullRefreshEvery
+        FrontBufferDamage.enabled = settings.smallDamage
         val antiAlias = !settings.fastInk
         if (renderer.antiAlias != antiAlias) {
             renderer.antiAlias = antiAlias

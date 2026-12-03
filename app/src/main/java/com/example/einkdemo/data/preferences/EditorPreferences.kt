@@ -30,6 +30,8 @@ data class EditorSettings(
     val motionPrediction: Boolean = true,
     /** How far ahead the predicted tail reaches, in ms of pen travel. */
     val predictionMs: Int = 24,
+    /** Send only the changed area of each front-buffer frame to the compositor (diagnostics A/B). */
+    val smallDamage: Boolean = true,
 ) {
     fun widthFor(brush: BrushType): Float = when (brush) {
         BrushType.PEN -> penWidth
@@ -63,6 +65,7 @@ class EditorPreferences(context: Context) {
             fastInk = prefs.getBoolean(KEY_FAST_INK, d.fastInk),
             motionPrediction = prefs.getBoolean(KEY_PREDICTION, d.motionPrediction),
             predictionMs = prefs.getInt(KEY_PREDICTION_MS, d.predictionMs),
+            smallDamage = prefs.getBoolean(KEY_SMALL_DAMAGE, d.smallDamage),
         )
     }
 
@@ -80,6 +83,7 @@ class EditorPreferences(context: Context) {
         putBoolean(KEY_FAST_INK, s.fastInk)
         putBoolean(KEY_PREDICTION, s.motionPrediction)
         putInt(KEY_PREDICTION_MS, s.predictionMs)
+        putBoolean(KEY_SMALL_DAMAGE, s.smallDamage)
     }
 
     private inline fun <reified E : Enum<E>> enumOr(name: String?, default: E): E =
@@ -99,5 +103,6 @@ class EditorPreferences(context: Context) {
         const val KEY_FAST_INK = "fast_ink"
         const val KEY_PREDICTION = "motion_prediction"
         const val KEY_PREDICTION_MS = "prediction_ms"
+        const val KEY_SMALL_DAMAGE = "small_damage"
     }
 }

@@ -135,6 +135,7 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                     onRenderMode = viewModel::setRenderMode,
                     onFingerDrawing = viewModel::setFingerDrawing,
                     onFastInk = viewModel::setFastInk,
+                    onSmallDamage = viewModel::setSmallDamage,
                     onPredictionMs = viewModel::setPredictionMs,
                     onAutoRefreshEvery = viewModel::setAutoFullRefreshEvery,
                     onMessage = { Toast.makeText(context, it, Toast.LENGTH_LONG).show() },

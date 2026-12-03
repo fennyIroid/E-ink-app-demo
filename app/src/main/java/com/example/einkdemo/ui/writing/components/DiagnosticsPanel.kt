@@ -60,6 +60,7 @@ fun DiagnosticsPanel(
     onRenderMode: (RenderMode) -> Unit,
     onFingerDrawing: (Boolean) -> Unit,
     onFastInk: (Boolean) -> Unit,
+    onSmallDamage: (Boolean) -> Unit,
     onPredictionMs: (Int) -> Unit,
     onAutoRefreshEvery: (Int) -> Unit,
     onMessage: (String) -> Unit,
@@ -159,6 +160,11 @@ fun DiagnosticsPanel(
                 if (settings.fastInk) "Fast ink: On" else "Fast ink: Off",
                 { onFastInk(!settings.fastInk) },
                 selected = settings.fastInk,
+            )
+            EinkButton(
+                if (settings.smallDamage) "Small damage: On" else "Small damage: Off",
+                { onSmallDamage(!settings.smallDamage) },
+                selected = settings.smallDamage,
             )
             EinkButton(
                 if (settings.motionPrediction) "Predict: ${settings.predictionMs} ms" else "Predict: Off",

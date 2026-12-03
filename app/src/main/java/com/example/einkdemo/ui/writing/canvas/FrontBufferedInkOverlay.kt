@@ -8,9 +8,13 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
+import android.graphics.Rect
+import android.graphics.Region
+import android.view.Surface
 import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
+import androidx.graphics.surface.SurfaceControlCompat
 import com.example.einkdemo.diagnostics.PerformanceMonitor
 
 /**
@@ -45,6 +49,10 @@ class FrontBufferedInkOverlay(
     }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val path = Path()
+    /** Area the last front-buffer draw touched; handed to the compositor as damage. */
+    private val damageLock = Any()
+    private var pendingDamage: Rect? = null
+    @Volatile private var unrotated = true
 
     init {
         setZOrderOnTop(true)
@@ -57,12 +65,18 @@ class FrontBufferedInkOverlay(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        unrotated = display?.rotation == Surface.ROTATION_0
         renderer = try {
             CanvasFrontBufferedRenderer(this, this)
         } catch (e: RuntimeException) {
             perf.log("Front-buffered renderer unavailable, using standard canvas: ${e.message}")
             null
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        unrotated = display?.rotation == Surface.ROTATION_0
     }
 
     override fun onDetachedFromWindow() {
@@ -101,7 +115,25 @@ class FrontBufferedInkOverlay(
             linePaint.strokeWidth = p.width
             canvas.drawPath(path, linePaint)
         }
+        if (FrontBufferDamage.enabled) {
+            val d = FrontBufferDamage.bounds(param, bufferWidth, bufferHeight)
+            synchronized(damageLock) {
+                pendingDamage = d?.let { r -> pendingDamage?.apply { union(r) } ?: r }
+            }
+        }
         batcher.onRendered(param, SystemClock.uptimeMillis())
+    }
+
+    override fun onFrontBufferedLayerRenderComplete(
+        frontBufferedLayerSurfaceControl: SurfaceControlCompat,
+        transaction: SurfaceControlCompat.Transaction,
+    ) {
+        val damage = synchronized(damageLock) { pendingDamage.also { pendingDamage = null } }
+        // Buffer coordinates equal view coordinates only without a buffer rotation.
+        if (damage != null && FrontBufferDamage.enabled && unrotated) {
+            transaction.setDamageRegion(frontBufferedLayerSurfaceControl, Region(damage))
+            perf.onFrontBufferDamage(damage.width() * damage.height())
+        }
     }
 
     private fun drawSegment(canvas: Canvas, seg: LiveSegment) {
