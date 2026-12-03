@@ -35,10 +35,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.einkdemo.di.AppContainer
+import com.example.einkdemo.domain.model.Bounds
 import com.example.einkdemo.domain.model.EditorTool
 import com.example.einkdemo.ui.writing.canvas.InkCanvasContainer
 import com.example.einkdemo.ui.writing.components.ClearPageDialog
 import com.example.einkdemo.ui.writing.components.DiagnosticsPanel
+import com.example.einkdemo.ui.writing.components.InkSelectionLayer
 import com.example.einkdemo.ui.writing.components.NotebooksDialog
 import com.example.einkdemo.ui.writing.components.RecognitionDialog
 import com.example.einkdemo.ui.writing.components.TextBoxLayer
@@ -68,13 +70,14 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
         val hit = textBoxAt(x, y)
         when {
             hit != null -> viewModel.selectTextBox(hit.id)
-            clipboard.hasText() -> {
+            clipboard.hasText() || currentState.hasInkClipboard -> {
                 viewModel.selectTextBox(null)
+                viewModel.clearInkSelection()
                 pasteAt = Offset(x, y)
             }
             else -> Toast.makeText(
                 context,
-                "Nothing to paste. Convert handwriting to text and tap Copy text first.",
+                "Nothing to paste. Copy a selection, or convert handwriting to text and tap Copy text first.",
                 Toast.LENGTH_LONG,
             ).show()
         }
@@ -145,7 +148,9 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                                     viewport = ViewportInfo(vp.scale, vp.offsetX, vp.offsetY)
                                 }
                                 it.controller.onLongPress = onLongPress
-                                it.controller.penHoldAllowed = { x, y -> textBoxAt(x, y) != null || clipboard.hasText() }
+                                it.controller.penHoldAllowed = { x, y ->
+                                    textBoxAt(x, y) != null || clipboard.hasText() || currentState.hasInkClipboard
+                                }
                                 inkHost = it
                             }
                     },
@@ -179,14 +184,23 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                     viewport = vp,
                     pasteAt = pasteAt,
                     textToolActive = textTool,
-                    onPaste = {
-                        val at = pasteAt
-                        pasteAt = null
-                        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
-                            ?.getItemAt(0)?.coerceToText(context)?.toString()
-                        if (at != null && !text.isNullOrBlank()) viewModel.pasteText(text, at.x, at.y)
-                        else Toast.makeText(context, "Clipboard has no text", Toast.LENGTH_SHORT).show()
-                    },
+                    onPaste = if (pasteAt != null && clipboard.hasText()) {
+                        {
+                            val at = pasteAt
+                            pasteAt = null
+                            val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)?.coerceToText(context)?.toString()
+                            if (at != null && !text.isNullOrBlank()) viewModel.pasteText(text, at.x, at.y)
+                            else Toast.makeText(context, "Clipboard has no text", Toast.LENGTH_SHORT).show()
+                        }
+                    } else null,
+                    onPasteInk = if (state.hasInkClipboard) {
+                        {
+                            val at = pasteAt
+                            pasteAt = null
+                            if (at != null) viewModel.pasteInk(at.x, at.y)
+                        }
+                    } else null,
                     onDismissPaste = { pasteAt = null },
                     onBackgroundTap = { x, y ->
                         val hadSelection = currentState.selectedTextId != null
@@ -209,6 +223,23 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                     onDelete = viewModel::deleteTextBox,
                     onMeasured = { id, h -> if (measuredHeights[id] != h) measuredHeights[id] = h },
                 )
+                val selectionBounds = remember(state.strokes, state.selectedStrokeIds) {
+                    val ids = state.selectedStrokeIds
+                    if (ids.isEmpty()) Bounds.EMPTY else Bounds.unionOf(state.strokes.filter { it.id in ids }.map { it.bounds })
+                }
+                if (!selectionBounds.isEmpty && pasteAt == null) {
+                    InkSelectionLayer(
+                        bounds = selectionBounds,
+                        viewport = vp,
+                        onPreview = { inkHost?.controller?.previewSelectionTransform(it) },
+                        onCommit = { inkHost?.controller?.commitSelectionTransform(it) },
+                        onCancel = { inkHost?.controller?.cancelSelectionTransform() },
+                        onConvert = viewModel::convertToText,
+                        onCut = viewModel::cutSelection,
+                        onCopy = viewModel::copySelection,
+                        onDelete = viewModel::deleteSelection,
+                    )
+                }
             }
             if (state.isLoading) {
                 Text("Opening…", modifier = Modifier.align(Alignment.Center))

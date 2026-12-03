@@ -16,6 +16,8 @@ interface InkCanvasListener {
     fun onErased(replacements: Map<String, List<Stroke>>)
     fun onEraseFinished()
     fun onSelectionChanged(ids: Set<String>)
+    /** The selection was moved, resized or rotated: these strokes replace the ones with their ids. */
+    fun onStrokesTransformed(updated: List<Stroke>)
 }
 
 /**

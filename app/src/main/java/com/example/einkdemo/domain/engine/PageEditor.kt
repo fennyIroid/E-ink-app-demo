@@ -40,6 +40,26 @@ class PageEditor(private val maxHistory: Int = 300) {
 
     fun addStroke(stroke: Stroke) = execute(EditCommand.AddStroke(stroke))
 
+    /** Adds several strokes as one undo step (e.g. pasted ink). */
+    fun addStrokes(added: List<Stroke>) {
+        if (added.isNotEmpty()) execute(EditCommand.AddStrokes(added))
+    }
+
+    /**
+     * Replaces strokes that share an id with one in [updated], in place (z-order kept), as one
+     * undo step: moving, resizing or rotating a selection. @return true when anything changed.
+     */
+    fun replaceStrokes(updated: List<Stroke>): Boolean {
+        val byId = updated.associateBy { it.id }
+        if (strokes.none { it.id in byId }) return false
+        endErase()
+        val before = strokes
+        val after = before.map { byId[it.id] ?: it }
+        strokes = after
+        pushHistory(EditCommand.ReplaceStrokes(before, after))
+        return true
+    }
+
     fun beginErase() {
         endErase()
         eraseSession = true
@@ -144,7 +164,15 @@ sealed interface EditCommand {
         override fun revert(list: List<Stroke>) = list.filterNot { it.id == stroke.id }
     }
 
-    /** A whole-list change (an eraser gesture); history is linear, so snapshots are exact. */
+    data class AddStrokes(val strokes: List<Stroke>) : EditCommand {
+        override fun apply(list: List<Stroke>) = list + strokes
+        override fun revert(list: List<Stroke>): List<Stroke> {
+            val ids = strokes.mapTo(HashSet()) { it.id }
+            return list.filterNot { it.id in ids }
+        }
+    }
+
+    /** A whole-list change (an eraser gesture or a selection transform); history is linear, so snapshots are exact. */
     class ReplaceStrokes(val before: List<Stroke>, val after: List<Stroke>) : EditCommand {
         override fun apply(list: List<Stroke>) = after
         override fun revert(list: List<Stroke>) = before

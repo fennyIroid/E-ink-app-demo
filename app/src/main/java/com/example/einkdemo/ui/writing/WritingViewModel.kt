@@ -10,7 +10,11 @@ import com.example.einkdemo.data.preferences.EditorPreferences
 import com.example.einkdemo.data.preferences.EditorSettings
 import com.example.einkdemo.data.repository.NotebookRepository
 import com.example.einkdemo.data.repository.PageAutoSaver
+import com.example.einkdemo.domain.engine.Affine
 import com.example.einkdemo.domain.engine.PageEditor
+import com.example.einkdemo.domain.engine.StrokeTransform
+import com.example.einkdemo.domain.model.Bounds
+import com.example.einkdemo.domain.model.PageSpec
 import com.example.einkdemo.domain.model.EditorTool
 import com.example.einkdemo.domain.model.PageContent
 import com.example.einkdemo.domain.model.PageSnapshot
@@ -56,6 +60,8 @@ class WritingViewModel(
     private var loadGeneration = 0
     private var recognitionJob: Job? = null
     private var saveStatusJob: Job? = null
+    /** Strokes from the last Copy/Cut of a selection (kept across pages). */
+    private var inkClipboard: List<Stroke> = emptyList()
 
     private val _state = MutableStateFlow(WritingUiState(settings = preferences.load()))
     val state: StateFlow<WritingUiState> = _state.asStateFlow()
@@ -185,7 +191,11 @@ class WritingViewModel(
                 strokes = editor.strokes,
                 strokesVersion = pageVersion,
                 textBoxes = editor.textBoxes,
-                // Undo/redo can take away the selected box.
+                // Undo/redo can take away selected ink or the selected box.
+                selectedStrokeIds = if (it.selectedStrokeIds.isEmpty()) it.selectedStrokeIds else {
+                    val alive = editor.strokes.mapTo(HashSet()) { s -> s.id }
+                    it.selectedStrokeIds.filterTo(LinkedHashSet()) { id -> id in alive }
+                },
                 selectedTextId = it.selectedTextId?.takeIf { id ->
                     editor.textBoxes.any { b -> b.id == id } || it.draftTextBox?.id == id
                 },
@@ -217,7 +227,60 @@ class WritingViewModel(
     }
 
     override fun onSelectionChanged(ids: Set<String>) {
-        _state.update { it.copy(selectedStrokeIds = ids) }
+        // One selection at a time: ink or a text box.
+        _state.update { it.copy(selectedStrokeIds = ids, selectedTextId = if (ids.isEmpty()) it.selectedTextId else null) }
+    }
+
+    override fun onStrokesTransformed(updated: List<Stroke>) {
+        if (editor.replaceStrokes(updated)) onDocumentChanged()
+    }
+
+    // ------------------------------------------------------------------ ink selection actions
+
+    private fun selectedStrokes(): List<Stroke> {
+        val ids = _state.value.selectedStrokeIds
+        return editor.strokes.filter { it.id in ids }
+    }
+
+    fun clearInkSelection() = _state.update { it.copy(selectedStrokeIds = emptySet()) }
+
+    fun copySelection() {
+        val selected = selectedStrokes()
+        if (selected.isEmpty()) return
+        inkClipboard = selected
+        _state.update { it.copy(hasInkClipboard = true) }
+        _events.trySend(WritingEvent.Message("Copied. Long-press on the page to paste it."))
+    }
+
+    fun deleteSelection() {
+        val ids = _state.value.selectedStrokeIds
+        _state.update { it.copy(selectedStrokeIds = emptySet()) }
+        if (ids.isNotEmpty() && editor.erase(ids)) onDocumentChanged()
+    }
+
+    fun cutSelection() {
+        val selected = selectedStrokes()
+        if (selected.isEmpty()) return
+        inkClipboard = selected
+        _state.update { it.copy(hasInkClipboard = true) }
+        deleteSelection()
+    }
+
+    /** Pastes the copied ink with its top-left at ([pageX], [pageY]) and selects it. */
+    fun pasteInk(pageX: Float, pageY: Float) {
+        val clip = inkClipboard
+        if (clip.isEmpty() || _state.value.pageId == null) return
+        val b = Bounds.unionOf(clip.map { it.bounds })
+        val x = pageX.coerceIn(0f, (PageSpec.WIDTH - b.width).coerceAtLeast(0f))
+        val y = pageY.coerceIn(0f, (PageSpec.HEIGHT - b.height).coerceAtLeast(0f))
+        val move = Affine.translate(x - b.left, y - b.top)
+        val now = System.currentTimeMillis()
+        val pasted = clip.map { StrokeTransform.apply(it, move, now, UUID.randomUUID().toString()) }
+        editor.addStrokes(pasted)
+        onDocumentChanged()
+        _state.update {
+            it.copy(selectedStrokeIds = pasted.mapTo(LinkedHashSet()) { s -> s.id }, selectedTextId = null, draftTextBox = null)
+        }
     }
 
     // ------------------------------------------------------------------ toolbar actions
@@ -290,20 +353,26 @@ class WritingViewModel(
         val box = TextBox.forText(UUID.randomUUID().toString(), text.trimEnd(), pageX, pageY, System.currentTimeMillis())
         editor.addTextBox(box)
         onDocumentChanged()
-        _state.update { it.copy(selectedTextId = box.id) }
+        _state.update { it.copy(selectedTextId = box.id, selectedStrokeIds = emptySet()) }
     }
 
     fun selectTextBox(id: String?) {
         if (id != null && editor.textBoxes.none { it.id == id }) return
         // Leaving an empty draft discards it (anything typed was committed before this call).
-        _state.update { it.copy(selectedTextId = id, draftTextBox = null) }
+        _state.update {
+            it.copy(
+                selectedTextId = id,
+                draftTextBox = null,
+                selectedStrokeIds = if (id != null) emptySet() else it.selectedStrokeIds,
+            )
+        }
     }
 
     /** Text tool on empty page: an empty box at ([pageX], [pageY]), selected for typing. */
     fun startNewTextBox(pageX: Float, pageY: Float): String? {
         if (_state.value.pageId == null) return null
         val box = TextBox.forText(UUID.randomUUID().toString(), "", pageX, pageY, System.currentTimeMillis())
-        _state.update { it.copy(selectedTextId = box.id, draftTextBox = box) }
+        _state.update { it.copy(selectedTextId = box.id, draftTextBox = box, selectedStrokeIds = emptySet()) }
         return box.id
     }
 

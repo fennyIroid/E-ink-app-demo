@@ -76,7 +76,10 @@ fun TextBoxLayer(
     pasteAt: Offset?,
     /** Text tool: taps on the page go to [onBackgroundTap] instead of the pen canvas. */
     textToolActive: Boolean,
-    onPaste: () -> Unit,
+    /** Pastes clipboard text; null when the clipboard has none. */
+    onPaste: (() -> Unit)?,
+    /** Pastes copied ink; null when there is none. */
+    onPasteInk: (() -> Unit)?,
     onDismissPaste: () -> Unit,
     /** Tap outside the selected box (or anywhere with the Text tool), in page units. */
     onBackgroundTap: (pageX: Float, pageY: Float) -> Unit,
@@ -145,7 +148,7 @@ fun TextBoxLayer(
                 onMeasured = onMeasured,
             )
         }
-        if (pasteAt != null) PastePopup(pasteAt, viewport, density, layerSize, onPaste)
+        if (pasteAt != null) PastePopup(pasteAt, viewport, density, layerSize, onPaste, onPasteInk)
     }
 }
 
@@ -156,7 +159,7 @@ private class CommitHolder {
 }
 
 private val TextColor = Color.Black
-private val FrameShape = RoundedCornerShape(6.dp)
+internal val FrameShape = RoundedCornerShape(6.dp)
 
 private fun Density.textStyle(box: TextBox, scale: Float) =
     TextStyle(color = TextColor, fontSize = (box.fontSize * scale).toSp())
@@ -405,7 +408,7 @@ private fun resize(b: TextBox, sx: Int, sy: Int, dx: Float, dy: Float): TextBox 
 }
 
 @Composable
-private fun BarAction(label: String, onClick: () -> Unit) {
+internal fun BarAction(label: String, onClick: () -> Unit) {
     Box(
         Modifier
             .clickable(
@@ -423,12 +426,19 @@ private fun BarAction(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BarDivider() {
+internal fun BarDivider() {
     Box(Modifier.width(1.dp).height(44.dp).background(Color.Black))
 }
 
 @Composable
-private fun PastePopup(at: Offset, vp: ViewportInfo, density: Density, layerSize: IntSize, onPaste: () -> Unit) {
+private fun PastePopup(
+    at: Offset,
+    vp: ViewportInfo,
+    density: Density,
+    layerSize: IntSize,
+    onPaste: (() -> Unit)?,
+    onPasteInk: (() -> Unit)?,
+) {
     var size by remember { mutableStateOf(IntSize.Zero) }
     with(density) {
         val gap = 12.dp.toPx()
@@ -436,14 +446,18 @@ private fun PastePopup(at: Offset, vp: ViewportInfo, density: Density, layerSize
         val py = vp.toViewY(at.y)
         val x = (px - size.width / 2).coerceIn(0f, (layerSize.width - size.width).toFloat().coerceAtLeast(0f))
         val y = (py - gap - size.height).let { if (it < 0f) py + gap else it }
-        Box(
+        Row(
             Modifier
                 .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
                 .onSizeChanged { size = it }
                 .background(Color.White, FrameShape)
-                .border(1.5.dp, Color.Black, FrameShape)
+                .border(1.5.dp, Color.Black, FrameShape),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            BarAction("Paste", onPaste)
+            val both = onPaste != null && onPasteInk != null
+            onPasteInk?.let { BarAction(if (both) "Paste ink" else "Paste", it) }
+            if (both) BarDivider()
+            onPaste?.let { BarAction(if (both) "Paste text" else "Paste", it) }
         }
     }
 }

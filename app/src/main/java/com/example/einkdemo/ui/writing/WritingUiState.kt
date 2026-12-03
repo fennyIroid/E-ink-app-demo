@@ -23,6 +23,8 @@ data class WritingUiState(
     val canRedo: Boolean = false,
     val settings: EditorSettings = EditorSettings(),
     val selectedStrokeIds: Set<String> = emptySet(),
+    /** Ink copied or cut from a selection, ready to paste with a long press. */
+    val hasInkClipboard: Boolean = false,
     val textBoxes: List<TextBox> = emptyList(),
     /** Text box showing its frame, handles and action bar (null = none). */
     val selectedTextId: String? = null,

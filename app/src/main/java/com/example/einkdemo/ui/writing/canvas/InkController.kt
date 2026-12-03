@@ -3,6 +3,7 @@ package com.example.einkdemo.ui.writing.canvas
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
@@ -12,9 +13,11 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import com.example.einkdemo.data.preferences.EditorSettings
 import com.example.einkdemo.diagnostics.PerformanceMonitor
+import com.example.einkdemo.domain.engine.Affine
 import com.example.einkdemo.domain.engine.LassoSelector
 import com.example.einkdemo.domain.engine.StrokeBuilder
 import com.example.einkdemo.domain.engine.StrokeEraser
+import com.example.einkdemo.domain.engine.StrokeTransform
 import com.example.einkdemo.domain.model.Bounds
 import com.example.einkdemo.domain.model.BrushType
 import com.example.einkdemo.domain.model.EditorTool
@@ -132,7 +135,12 @@ class InkController(
     private var background = PageBackground.BLANK
     private var settings = EditorSettings()
     private var selectedIds: Set<String> = emptySet()
-    private var selectionBounds: Bounds? = null
+    /**
+     * Selection being moved/resized/rotated: the selected strokes are taken out of the raster and
+     * drawn through [transformMatrix] on top of it until the gesture is committed or cancelled.
+     */
+    private var transformActive = false
+    private val transformMatrix = Matrix()
 
     // Active gesture.
     private enum class Mode { NONE, DRAW, ERASE, LASSO }
@@ -309,10 +317,69 @@ class InkController(
         if (selectedIds != this.selectedIds) setSelection(selectedIds)
     }
 
+    // The selection frame, handles and action bar are drawn by the Compose layer above the canvas.
     private fun setSelection(ids: Set<String>) {
+        if (transformActive && ids != selectedIds) cancelSelectionTransform()
         selectedIds = ids
-        selectionBounds = if (ids.isEmpty()) null
-        else Bounds.unionOf(strokes.filter { it.id in ids }.map { it.bounds }).takeIf { !it.isEmpty }
+    }
+
+    private fun selectionBounds(): Bounds =
+        Bounds.unionOf(strokes.filter { it.id in selectedIds }.map { it.bounds })
+
+    // ---------------------------------------------------------------- selection transform
+
+    /** Shows the selection moved by [t] (page units) without changing any stroke yet. */
+    fun previewSelectionTransform(t: Affine) {
+        if (selectedIds.isEmpty() || viewport.viewWidth == 0) return
+        if (!transformActive) {
+            endWritingSession("selection transform")
+            transformActive = true
+            val region = selectionBounds()
+            if (!region.isEmpty) {
+                val dirty = cache.redrawRegion(viewport, background, strokes.filter { it.id !in selectedIds }, region)
+                eink.onRegionUpdated(host, dirty, "selection lifted")
+            }
+        }
+        transformMatrix.setValues(t.toArray9())
+        host.invalidateCanvas()
+    }
+
+    /** Applies [t] to the selected strokes and reports them to the ViewModel (one undo step). */
+    fun commitSelectionTransform(t: Affine) {
+        if (selectedIds.isEmpty() || t.isIdentity) {
+            cancelSelectionTransform()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val updated = ArrayList<Stroke>(selectedIds.size)
+        var region = Bounds.EMPTY
+        strokes = strokes.map { s ->
+            if (s.id !in selectedIds) s
+            else StrokeTransform.apply(s, t, now).also {
+                updated += it
+                region = region.union(s.bounds).union(it.bounds)
+            }
+        }
+        transformActive = false
+        redrawChanged(region, "selection transformed")
+        listener?.let { it.onStrokesTransformed(updated); localVersion = it.documentVersion }
+    }
+
+    /** Puts the selection back where it was. */
+    fun cancelSelectionTransform() {
+        if (!transformActive) return
+        transformActive = false
+        redrawChanged(selectionBounds(), "selection transform cancelled")
+    }
+
+    private fun redrawChanged(region: Bounds, reason: String) {
+        if (region.area > LARGE_CHANGE_FRACTION * PageSpec.WIDTH * PageSpec.HEIGHT) {
+            rebuildAll(reason)
+            eink.requestFullRefresh(host, reason)
+        } else if (!region.isEmpty) {
+            val dirty = cache.redrawRegion(viewport, background, strokes, region)
+            eink.onRegionUpdated(host, dirty, reason)
+        }
         host.invalidateCanvas()
     }
 
@@ -339,6 +406,7 @@ class InkController(
         }
         // A real document change must be visible in the canvas, not hidden under the live layer.
         endWritingSession(reason)
+        cancelSelectionTransform()
         strokes = newList
         if (prefix == old.size) {
             // Pure append (e.g. redo of a stroke): draw just the new strokes.
@@ -349,12 +417,14 @@ class InkController(
             }
             dirty?.let { eink.onRegionUpdated(host, it, "$reason: +${newList.size - prefix}") }
         } else {
-            val oldIds = old.mapTo(HashSet(old.size)) { it.id }
-            val newIds = newList.mapTo(HashSet(newList.size)) { it.id }
+            // Strokes compare by id + modifiedAt, so a moved stroke (same id) counts as changed
+            // and both where it was and where it is now get redrawn.
+            val oldSet = HashSet(old)
+            val newSet = HashSet(newList)
             var region = Bounds.EMPTY
             var changed = 0
-            for (s in old) if (s.id !in newIds) { region = region.union(s.bounds); changed++ }
-            for (s in newList) if (s.id !in oldIds) { region = region.union(s.bounds); changed++ }
+            for (s in old) if (s !in newSet) { region = region.union(s.bounds); changed++ }
+            for (s in newList) if (s !in oldSet) { region = region.union(s.bounds); changed++ }
             if (changed == 0) {
                 // Same strokes, different order: re-render everything they cover.
                 for (i in prefix until newList.size) region = region.union(newList[i].bounds)
@@ -368,7 +438,10 @@ class InkController(
                 eink.onRegionUpdated(host, dirty, "$reason: $changed changed")
             }
         }
-        if (selectedIds.isNotEmpty()) setSelection(selectedIds.filterTo(HashSet()) { id -> newList.any { it.id == id } })
+        if (selectedIds.isNotEmpty()) {
+            val alive = newList.mapTo(HashSet(newList.size)) { it.id }
+            setSelection(selectedIds.filterTo(HashSet()) { it in alive })
+        }
         host.invalidateCanvas()
     }
 
@@ -396,6 +469,12 @@ class InkController(
             // overlay's own renderer, never pixel-identical to the canvas) must go first, or every
             // patch visibly changes all the ink in its rectangle (blinking, leftover residue).
             endWritingSession("tool ${mode.name.lowercase()}")
+        }
+        // Writing, erasing or a new lasso outside the selection frame drops the selection.
+        if (selectedIds.isNotEmpty()) {
+            cancelSelectionTransform()
+            setSelection(emptySet())
+            listener?.onSelectionChanged(emptySet())
         }
         if (StylusInputAdapter.isStylus(toolType)) lastPenSeenMs = SystemClock.uptimeMillis()
         if (mode == Mode.DRAW || mode == Mode.LASSO) startHold(sample.x, sample.y, fromPen = true)
@@ -430,10 +509,6 @@ class InkController(
             Mode.LASSO -> {
                 lassoCount = 0
                 addLassoPoint(px, py)
-                if (selectedIds.isNotEmpty()) {
-                    setSelection(emptySet())
-                    listener?.onSelectionChanged(emptySet())
-                }
             }
             Mode.NONE -> Unit
         }
@@ -852,9 +927,11 @@ class InkController(
             drawPrediction(canvas, b)
         }
 
-        selectionBounds?.let { b ->
-            val pad = 6f / viewport.scale
-            canvas.drawRect(b.left - pad, b.top - pad, b.right + pad, b.bottom + pad, overlayPaint)
+        if (transformActive) {
+            canvas.save()
+            canvas.concat(transformMatrix)
+            for (s in strokes) if (s.id in selectedIds) renderer.drawStroke(canvas, s)
+            canvas.restore()
         }
         if (lassoCount > 1) {
             lassoPath.reset()
