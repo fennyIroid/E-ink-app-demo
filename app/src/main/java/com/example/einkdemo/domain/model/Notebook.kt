@@ -21,6 +21,7 @@ data class PageContent(
     val page: Page,
     val strokes: List<Stroke>,
     val loadWarning: String? = null,
+    val textBoxes: List<TextBox> = emptyList(),
 )
 
 data class NotebookSummary(
@@ -36,6 +37,7 @@ data class PageSnapshot(
     val pageId: String,
     val version: Long,
     val strokes: List<Stroke>,
+    val textBoxes: List<TextBox> = emptyList(),
 )
 
 data class SaveResult(val bytes: Long, val durationMs: Long, val strokeCount: Int)

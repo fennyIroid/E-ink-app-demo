@@ -2,10 +2,12 @@ package com.example.einkdemo.ui.writing.canvas
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Region
 import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.os.SystemClock
 import android.view.SurfaceView
@@ -57,6 +59,14 @@ class GlFrontBufferedInkOverlay(
     private var vertexCount = 0
     private val damageLock = Any()
     private var pendingDamage: Region? = null
+    // Eraser patches (textured quads).
+    private var texProgram = 0
+    private var texPos = 0
+    private var texUv = 0
+    private var texMvp = 0
+    private var texSampler = 0
+    private var texture = 0
+    private val patchBuffer: FloatBuffer = allocate(24)
 
     init {
         setZOrderOnTop(true)
@@ -90,6 +100,8 @@ class GlFrontBufferedInkOverlay(
     override fun clearAfterCommit() = batcher.clearAfterCommit()
     override fun cancelLive() = batcher.cancel()
     override fun warmUp() = batcher.warmUp()
+    override fun setPatchSource(source: () -> LiveSegment?) { batcher.patchSource = source }
+    override fun requestPatch() = batcher.requestPatch()
     override fun setPrediction(prediction: LivePrediction?) = batcher.setPrediction(prediction)
 
     // ---- GL callbacks (render thread)
@@ -167,6 +179,14 @@ class GlFrontBufferedInkOverlay(
         vertexCount = 0
         var color = segments[0].color
         for (seg in segments) {
+            val patch = seg.patch
+            if (patch != null) {
+                // Keep drawing order: flush the ink so far, then the eraser patch on top.
+                drawTriangles(color)
+                vertexCount = 0
+                drawPatch(seg, patch)
+                continue
+            }
             if (seg.color != color) {
                 drawTriangles(color)
                 vertexCount = 0
@@ -269,6 +289,60 @@ class GlFrontBufferedInkOverlay(
         GLES20.glDisableVertexAttribArray(aPos)
     }
 
+    /** Eraser result: the changed canvas pixels (others transparent), as a textured quad. */
+    private fun drawPatch(seg: LiveSegment, bitmap: Bitmap) {
+        ensureTextureProgram()
+        val l = seg.sx; val t = seg.sy; val r = seg.ex; val b = seg.ey
+        // x, y, u, v — bitmap row 0 is the rect's top edge (view coords, same space as the ink).
+        val quad = floatArrayOf(
+            l, t, 0f, 0f, r, t, 1f, 0f, l, b, 0f, 1f,
+            r, t, 1f, 0f, r, b, 1f, 1f, l, b, 0f, 1f,
+        )
+        patchBuffer.clear()
+        patchBuffer.put(quad)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        GLES20.glUseProgram(texProgram)
+        GLES20.glUniformMatrix4fv(texMvp, 1, false, mvp, 0)
+        GLES20.glUniform1i(texSampler, 0)
+        patchBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(texPos)
+        GLES20.glVertexAttribPointer(texPos, 2, GLES20.GL_FLOAT, false, 16, patchBuffer)
+        patchBuffer.position(2)
+        GLES20.glEnableVertexAttribArray(texUv)
+        GLES20.glVertexAttribPointer(texUv, 2, GLES20.GL_FLOAT, false, 16, patchBuffer)
+        // Unchanged pixels are transparent: blend (premultiplied) so they leave the layer as is.
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisableVertexAttribArray(texPos)
+        GLES20.glDisableVertexAttribArray(texUv)
+    }
+
+    private fun ensureTextureProgram() {
+        if (texProgram != 0) return
+        val vs = compile(GLES20.GL_VERTEX_SHADER, TEX_VERTEX_SHADER)
+        val fs = compile(GLES20.GL_FRAGMENT_SHADER, TEX_FRAGMENT_SHADER)
+        texProgram = GLES20.glCreateProgram().also {
+            GLES20.glAttachShader(it, vs)
+            GLES20.glAttachShader(it, fs)
+            GLES20.glLinkProgram(it)
+        }
+        texPos = GLES20.glGetAttribLocation(texProgram, "aPos")
+        texUv = GLES20.glGetAttribLocation(texProgram, "aUv")
+        texMvp = GLES20.glGetUniformLocation(texProgram, "uMvp")
+        texSampler = GLES20.glGetUniformLocation(texProgram, "uTex")
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        texture = ids[0]
+    }
+
     private fun ensureProgram() {
         if (program != 0) return
         val vs = compile(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
@@ -301,6 +375,20 @@ class GlFrontBufferedInkOverlay(
             precision mediump float;
             uniform vec4 uColor;
             void main() { gl_FragColor = uColor; }
+        """
+
+        const val TEX_VERTEX_SHADER = """
+            uniform mat4 uMvp;
+            attribute vec2 aPos;
+            attribute vec2 aUv;
+            varying vec2 vUv;
+            void main() { vUv = aUv; gl_Position = uMvp * vec4(aPos, 0.0, 1.0); }
+        """
+        const val TEX_FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uTex;
+            varying vec2 vUv;
+            void main() { gl_FragColor = texture2D(uTex, vUv); }
         """
 
         fun allocate(floats: Int): FloatBuffer =

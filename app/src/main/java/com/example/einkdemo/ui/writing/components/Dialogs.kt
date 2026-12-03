@@ -37,7 +37,7 @@ private val DialogShape = RoundedCornerShape(8.dp)
 private val DialogModifier = Modifier.border(2.dp, Color.Black, DialogShape)
 
 @Composable
-fun ClearPageDialog(strokeCount: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+fun ClearPageDialog(strokeCount: Int, textCount: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         modifier = DialogModifier,
@@ -45,7 +45,13 @@ fun ClearPageDialog(strokeCount: Int, onConfirm: () -> Unit, onDismiss: () -> Un
         tonalElevation = 0.dp,
         containerColor = Color.White,
         title = { Text("Clear page?") },
-        text = { Text("This removes all $strokeCount strokes on this page. You can undo it afterwards.") },
+        text = {
+            val what = buildList {
+                if (strokeCount > 0) add("$strokeCount strokes")
+                if (textCount > 0) add("$textCount text boxes")
+            }.joinToString(" and ")
+            Text("This removes all $what on this page. You can undo it afterwards.")
+        },
         confirmButton = { EinkButton("Clear page", onConfirm, selected = true) },
         dismissButton = { EinkButton("Cancel", onDismiss) },
     )

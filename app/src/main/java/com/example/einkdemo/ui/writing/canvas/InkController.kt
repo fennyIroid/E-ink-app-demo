@@ -1,17 +1,20 @@
 package com.example.einkdemo.ui.writing.canvas
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import com.example.einkdemo.data.preferences.EditorSettings
 import com.example.einkdemo.diagnostics.PerformanceMonitor
 import com.example.einkdemo.domain.engine.LassoSelector
 import com.example.einkdemo.domain.engine.StrokeBuilder
-import com.example.einkdemo.domain.engine.StrokeHitTester
+import com.example.einkdemo.domain.engine.StrokeEraser
 import com.example.einkdemo.domain.model.Bounds
 import com.example.einkdemo.domain.model.BrushType
 import com.example.einkdemo.domain.model.EditorTool
@@ -81,11 +84,36 @@ class InkController(
         fun cancelLive()
         /** Pen approaching: wake the render pipeline before the first ink. */
         fun warmUp()
+        /** Where eraser patches come from; pulled when a frame is submitted. */
+        fun setPatchSource(source: () -> LiveSegment?)
+        /** Eraser output is waiting in the patch source. */
+        fun requestPatch()
     }
 
     var listener: InkCanvasListener? = null
     val input = StylusInputAdapter(this, perf, density)
     val viewport = PageViewport()
+
+    /** Called after layout so overlays (text boxes) can map page units to view pixels. */
+    var onViewportChanged: ((PageViewport) -> Unit)? = null
+
+    /** Long press on the page (finger held still, or pen held still), in page units. */
+    var onLongPress: ((pageX: Float, pageY: Float) -> Unit)? = null
+    /**
+     * Whether holding the pen still at (pageX, pageY) should become a long press instead of ink.
+     * Asked only when the hold time has passed, so ordinary pauses while writing are unaffected
+     * unless there is something to paste or a text box under the pen.
+     */
+    var penHoldAllowed: ((pageX: Float, pageY: Float) -> Boolean)? = null
+
+    // Long-press tracking (view coordinates). Off the pen path: one Runnable per pen-down.
+    private val holdSlopPx = HOLD_SLOP_DP * density
+    private var holdX = 0f
+    private var holdY = 0f
+    private var holdFromPen = false
+    private var holdFingerId = -1
+    private var lastPenSeenMs = 0L
+    private val holdRunnable = Runnable { onHoldTimeout() }
 
     init {
         CpuBoost.init(host.view.context)
@@ -98,6 +126,8 @@ class InkController(
 
     // Document state as last reconciled with the ViewModel.
     private var strokes: List<Stroke> = emptyList()
+    /** Document version of the last edit this canvas reported (see [InkCanvasListener.documentVersion]). */
+    private var localVersion = 0L
     private var pageKey: String? = null
     private var background = PageBackground.BLANK
     private var settings = EditorSettings()
@@ -110,7 +140,83 @@ class InkController(
     private var builder: StrokeBuilder? = null
     private var eraserX = 0f
     private var eraserY = 0f
-    private val erasedThisGesture = HashSet<String>()
+    private var strokesErasedThisGesture = 0
+    // Eraser changes since the last input batch: what the ViewModel must apply (keyed by ids it
+    // knows, i.e. as of the last batch), which original stroke each new piece came from, and the
+    // page area to redraw.
+    private val eraseReplacements = LinkedHashMap<String, List<Stroke>>()
+    private val pieceOrigin = HashMap<String, String>()
+    private var eraseRegion = Bounds.EMPTY
+    /**
+     * Eraser output not yet on the live layer: per batch, only the canvas pixels that changed
+     * (unchanged pixels transparent), cropped to their bounding box. Re-sending unchanged ink
+     * through the fast front-buffer path made nearby ink (grey pencil, anti-aliased edges) look
+     * darker and smeared until the canvas sync restored it.
+     */
+    private class PixelDiff(val bitmap: Bitmap, val x: Int, val y: Int)
+    private val pendingDiffs = ArrayList<PixelDiff>()
+    private var patchEventMs = 0L
+    private var pixBefore = IntArray(0)
+    private var pixAfter = IntArray(0)
+    private val patchSource: () -> LiveSegment? = patch@{
+        if (pendingDiffs.isEmpty()) return@patch null
+        val first = pendingDiffs[0]
+        val bounds = Rect(first.x, first.y, first.x + first.bitmap.width, first.y + first.bitmap.height)
+        for (d in pendingDiffs) bounds.union(d.x, d.y, d.x + d.bitmap.width, d.y + d.bitmap.height)
+        val bitmap = if (pendingDiffs.size == 1) first.bitmap else {
+            // Several batches while a frame rendered: merge, newest on top.
+            Bitmap.createBitmap(bounds.width(), bounds.height(), Bitmap.Config.ARGB_8888).also { merged ->
+                val c = Canvas(merged)
+                for (d in pendingDiffs) c.drawBitmap(d.bitmap, (d.x - bounds.left).toFloat(), (d.y - bounds.top).toFloat(), null)
+            }
+        }
+        pendingDiffs.clear()
+        val l = bounds.left.toFloat(); val t = bounds.top.toFloat()
+        LiveSegment(l, t, l, t, bounds.right.toFloat(), bounds.bottom.toFloat(), 0f, 0, false, patchEventMs, false, bitmap)
+    }
+
+    /** Redraws [region] in the cache and queues the pixels that changed. @return the redrawn rect. */
+    private fun redrawAndDiff(region: Bounds, eventUptimeMs: Long): Rect {
+        val bmp = cache.bitmap ?: return cache.redrawRegion(viewport, background, strokes, region)
+        val r = viewport.toViewRect(region)
+        if (r.isEmpty || !r.intersect(0, 0, bmp.width, bmp.height)) return cache.redrawRegion(viewport, background, strokes, region)
+        val w = r.width()
+        val h = r.height()
+        if (pixBefore.size < w * h) {
+            pixBefore = IntArray(w * h)
+            pixAfter = IntArray(w * h)
+        }
+        bmp.getPixels(pixBefore, 0, w, r.left, r.top, w, h)
+        val dirty = cache.redrawRegion(viewport, background, strokes, region)
+        bmp.getPixels(pixAfter, 0, w, r.left, r.top, w, h)
+        var minX = w; var minY = h; var maxX = -1; var maxY = -1
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                if (pixBefore[row + x] != pixAfter[row + x]) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < 0) return dirty
+        val dw = maxX - minX + 1
+        val dh = maxY - minY + 1
+        val out = IntArray(dw * dh)
+        for (y in 0 until dh) {
+            val row = (y + minY) * w + minX
+            for (x in 0 until dw) {
+                val a = pixAfter[row + x]
+                out[y * dw + x] = if (a != pixBefore[row + x]) a else 0
+            }
+        }
+        if (pendingDiffs.isEmpty()) patchEventMs = eventUptimeMs
+        pendingDiffs += PixelDiff(Bitmap.createBitmap(out, dw, dh, Bitmap.Config.ARGB_8888), r.left + minX, r.top + minY)
+        return dirty
+    }
+
     private var lassoX = FloatArray(256)
     private var lassoY = FloatArray(256)
     private var lassoCount = 0
@@ -155,6 +261,7 @@ class InkController(
         val s = viewport.scale
         overlayPaint.strokeWidth = 1.5f / s
         overlayPaint.pathEffect = DashPathEffect(floatArrayOf(8f / s, 6f / s), 0f)
+        onViewportChanged?.invoke(viewport)
         if (pageKey != null) {
             rebuildAll("layout ${width}x$height")
             eink.requestFullRefresh(host, "layout changed")
@@ -166,6 +273,7 @@ class InkController(
         pageKey: String,
         background: PageBackground,
         strokes: List<Stroke>,
+        strokesVersion: Long,
         selectedIds: Set<String>,
         settings: EditorSettings,
     ) {
@@ -189,9 +297,13 @@ class InkController(
             this.pageKey = pageKey
             this.background = background
             this.strokes = strokes
+            localVersion = strokesVersion
             rebuildAll("page opened")
             eink.requestFullRefresh(host, "page opened")
-        } else if (strokes !== this.strokes) {
+        } else if (strokes !== this.strokes && strokesVersion >= localVersion) {
+            // Older lists are the ViewModel's echo of an edit this canvas has since built on
+            // (it arrives a frame late during a fast erase). Diffing against one would roll the
+            // page back, redraw whole strokes and, for long ones, flash the full screen.
             applyDiff(strokes, "model update")
         }
         if (selectedIds != this.selectedIds) setSelection(selectedIds)
@@ -264,6 +376,8 @@ class InkController(
 
     override fun onStrokeBegin(sample: StylusInputAdapter.InputSample, eraserRequested: Boolean, toolType: Int) {
         if (pageKey == null || viewport.viewWidth == 0) return
+        // Text tool: taps are handled by the text layer above the canvas; never ink.
+        if (settings.tool == EditorTool.TEXT && !eraserRequested) return
         lastRawX = sample.x
         lastRawY = sample.y
         lastRawT = sample.uptimeMs
@@ -278,8 +392,13 @@ class InkController(
             // Keep writing on the live layer: postpone the session sync.
             host.view.removeCallbacks(sessionSyncRunnable)
         } else {
+            // Eraser too: its patches are copies of the canvas, so the live-layer ink (drawn by the
+            // overlay's own renderer, never pixel-identical to the canvas) must go first, or every
+            // patch visibly changes all the ink in its rectangle (blinking, leftover residue).
             endWritingSession("tool ${mode.name.lowercase()}")
         }
+        if (StylusInputAdapter.isStylus(toolType)) lastPenSeenMs = SystemClock.uptimeMillis()
+        if (mode == Mode.DRAW || mode == Mode.LASSO) startHold(sample.x, sample.y, fromPen = true)
         CpuBoost.boost()
         eink.onPenDown(host)
         perf.onStrokeStarted(
@@ -302,7 +421,7 @@ class InkController(
                 emitLiveSegment(b, 0, sample.uptimeMs)
             }
             Mode.ERASE -> {
-                erasedThisGesture.clear()
+                strokesErasedThisGesture = 0
                 eraserX = px
                 eraserY = py
                 listener?.onEraseStarted()
@@ -321,6 +440,7 @@ class InkController(
     }
 
     override fun onStrokeSample(sample: StylusInputAdapter.InputSample) {
+        if (holdFromPen && movedBeyondSlop(sample.x, sample.y)) stopHold()
         lastRawX = sample.x
         lastRawY = sample.y
         lastRawT = sample.uptimeMs
@@ -375,6 +495,7 @@ class InkController(
     }
 
     override fun onPenNear() {
+        lastPenSeenMs = SystemClock.uptimeMillis()
         if (pageKey == null) return
         CpuBoost.boost()
         host.frontBuffer?.warmUp()
@@ -404,20 +525,25 @@ class InkController(
     }
 
     override fun onBatchProcessed(eventUptimeMs: Long) {
+        if (mode == Mode.ERASE) flushErase(eventUptimeMs)
         // Runs after pen-up too (mode is NONE by then) so the stroke's last segment is drawn.
         host.frontBuffer?.flush()
         if (mode == Mode.NONE) return
         // Front-buffered strokes are measured on the render thread instead.
         if (mode == Mode.DRAW && liveInkExternal) return
+        // The eraser invalidates the canvas itself, only when something was erased.
+        if (mode == Mode.ERASE) return
         perf.markInputPending(eventUptimeMs)
         host.invalidateCanvas()
     }
 
     override fun onStrokeEnd() {
+        if (holdFromPen) stopHold()
         when (mode) {
             Mode.DRAW -> commitStroke()
             Mode.ERASE -> {
-                perf.onStrokeFinished(erasedThisGesture.size)
+                flushErase(lastRawT)
+                perf.onStrokeFinished(strokesErasedThisGesture)
                 listener?.onEraseFinished()
             }
             Mode.LASSO -> {
@@ -437,6 +563,7 @@ class InkController(
     }
 
     override fun onStrokeCancel(reason: String) {
+        if (holdFromPen) stopHold()
         when (mode) {
             // The live stroke was never rasterised, so dropping it leaves no marks.
             Mode.DRAW -> {
@@ -447,7 +574,10 @@ class InkController(
                 if (motionInkActive) host.motionEventInk?.cancel()
                 motionInkActive = false
             }
-            Mode.ERASE -> listener?.onEraseFinished()
+            Mode.ERASE -> {
+                flushErase(lastRawT)
+                listener?.onEraseFinished()
+            }
             Mode.LASSO -> lassoCount = 0
             Mode.NONE -> Unit
         }
@@ -480,7 +610,7 @@ class InkController(
             eink.onRegionUpdated(host, dirty, "stroke")
         }
         perf.onStrokeFinished(stroke.pointCount)
-        listener?.onStrokeCompleted(stroke)
+        listener?.let { it.onStrokeCompleted(stroke); localVersion = it.documentVersion }
     }
 
     /**
@@ -496,17 +626,79 @@ class InkController(
         host.invalidateCanvas()
     }
 
+    /**
+     * Cuts away only the ink under the eraser; touched strokes are replaced by their remains.
+     * Updates the stroke list per sample; redrawing and reporting happen once per input batch
+     * ([flushErase]).
+     */
     private fun eraseTo(px: Float, py: Float) {
-        val hits = StrokeHitTester.strokesHit(
-            strokes, eraserX, eraserY, px, py, settings.eraserRadius, erasedThisGesture
-        )
+        val x0 = eraserX
+        val y0 = eraserY
         eraserX = px
         eraserY = py
-        if (hits.isEmpty()) return
-        erasedThisGesture.addAll(hits)
-        val hitSet = hits.toHashSet()
-        applyDiff(strokes.filterNot { it.id in hitSet }, "erase")
-        listener?.onEraseHits(hits)
+        var rep: HashMap<String, List<Stroke>>? = null
+        val now = System.currentTimeMillis()
+        for (s in strokes) {
+            val r = StrokeEraser.erase(s, x0, y0, px, py, settings.eraserRadius, { UUID.randomUUID().toString() }, now)
+                ?: continue
+            (rep ?: HashMap<String, List<Stroke>>().also { rep = it })[s.id] = r.pieces
+            eraseRegion = eraseRegion.union(r.dirty)
+            // Compose with earlier cuts of this batch, keyed by the stroke the ViewModel knows.
+            val origin = pieceOrigin[s.id]
+            if (origin == null) {
+                eraseReplacements[s.id] = r.pieces
+                strokesErasedThisGesture++
+            } else {
+                eraseReplacements[origin] = eraseReplacements.getValue(origin).flatMap { if (it.id == s.id) r.pieces else listOf(it) }
+            }
+            for (piece in r.pieces) pieceOrigin[piece.id] = origin ?: s.id
+        }
+        val changes = rep ?: return
+        val newList = ArrayList<Stroke>(strokes.size + changes.size)
+        for (s in strokes) {
+            val pieces = changes[s.id]
+            if (pieces == null) newList.add(s) else newList.addAll(pieces)
+        }
+        strokes = newList
+    }
+
+    /** Shows this batch's erasing and reports it to the ViewModel. */
+    private fun flushErase(eventUptimeMs: Long) {
+        if (eraseReplacements.isEmpty()) return
+        val region = eraseRegion
+        eraseRegion = Bounds.EMPTY
+        if (region.area > LARGE_CHANGE_FRACTION * PageSpec.WIDTH * PageSpec.HEIGHT) {
+            endWritingSession("large erase")
+            rebuildAll("erase: large change")
+            eink.requestFullRefresh(host, "erase: large change")
+        } else if (!region.isEmpty) {
+            val fb = host.frontBuffer
+            val dirty = if (fb != null) redrawAndDiff(region, eventUptimeMs)
+                else cache.redrawRegion(viewport, background, strokes, region)
+            if (fb != null && !dirty.isEmpty) {
+                // Front-buffer latency: put the changed pixels on the live layer; the canvas view
+                // catches up when the session syncs.
+                fb.setPatchSource(patchSource)
+                fb.requestPatch()
+                sessionDirty = sessionDirty?.apply { union(dirty) } ?: Rect(dirty)
+                host.view.removeCallbacks(sessionSyncRunnable)
+                host.view.postDelayed(sessionSyncRunnable, SESSION_IDLE_MS)
+            } else {
+                endWritingSession("erase")
+                eink.onRegionUpdated(host, dirty, "erase")
+                perf.markInputPending(eventUptimeMs)
+                host.invalidateCanvas()
+            }
+        }
+        if (selectedIds.isNotEmpty()) {
+            val alive = strokes.mapTo(HashSet()) { it.id }
+            val kept = selectedIds.filterTo(HashSet()) { it in alive }
+            if (kept != selectedIds) setSelection(kept)
+        }
+        val rep = LinkedHashMap(eraseReplacements)
+        eraseReplacements.clear()
+        pieceOrigin.clear()
+        listener?.let { it.onErased(rep); localVersion = it.documentVersion }
     }
 
     private fun addLassoPoint(px: Float, py: Float) {
@@ -563,6 +755,78 @@ class InkController(
         )
     }
 
+    // ---------------------------------------------------------------- long press
+
+    /** Pen hovering: a finger touching now is most likely the writing hand resting on the screen. */
+    fun notePenHover() {
+        lastPenSeenMs = SystemClock.uptimeMillis()
+    }
+
+    /**
+     * Finger touches that do not write (finger drawing off). Watches for a finger held still;
+     * the event still goes to [input] afterwards, which ignores it.
+     */
+    fun onFingerTouch(event: MotionEvent) {
+        if (input.fingerDrawingEnabled) return
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val i = event.actionIndex
+                if (event.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) return
+                holdFingerId = event.getPointerId(i)
+                startHold(event.getX(i), event.getY(i), fromPen = false)
+            }
+            // A second finger (pinch, palm) is not a long press.
+            MotionEvent.ACTION_POINTER_DOWN -> if (!holdFromPen) stopHold()
+            MotionEvent.ACTION_MOVE -> if (!holdFromPen && holdFingerId >= 0) {
+                val i = event.findPointerIndex(holdFingerId)
+                if (i < 0 || movedBeyondSlop(event.getX(i), event.getY(i))) stopHold()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (!holdFromPen) stopHold()
+        }
+    }
+
+    private fun startHold(x: Float, y: Float, fromPen: Boolean) {
+        if (onLongPress == null || pageKey == null) return
+        host.view.removeCallbacks(holdRunnable)
+        holdX = x
+        holdY = y
+        holdFromPen = fromPen
+        val delay = if (fromPen) PEN_HOLD_MS else ViewConfiguration.getLongPressTimeout().toLong()
+        host.view.postDelayed(holdRunnable, delay)
+    }
+
+    private fun stopHold() {
+        host.view.removeCallbacks(holdRunnable)
+        holdFromPen = false
+        holdFingerId = -1
+    }
+
+    private fun movedBeyondSlop(x: Float, y: Float): Boolean {
+        val dx = x - holdX
+        val dy = y - holdY
+        return dx * dx + dy * dy > holdSlopPx * holdSlopPx
+    }
+
+    private fun onHoldTimeout() {
+        val fromPen = holdFromPen
+        holdFromPen = false
+        holdFingerId = -1
+        val callback = onLongPress ?: return
+        val px = viewport.toPageX(holdX)
+        val py = viewport.toPageY(holdY)
+        if (px < 0f || py < 0f || px > PageSpec.WIDTH || py > PageSpec.HEIGHT) return
+        if (fromPen) {
+            if (mode != Mode.DRAW && mode != Mode.LASSO) return
+            if (penHoldAllowed?.invoke(px, py) != true) return
+            // Drop the dot the pen made: a cancelled stroke leaves no marks.
+            input.cancel("long press")
+        } else {
+            // Writing hand resting on the glass, or the pen is busy: not a long press.
+            if (input.isStrokeActive || SystemClock.uptimeMillis() - lastPenSeenMs < PEN_RECENT_MS) return
+        }
+        callback(px, py)
+    }
+
     // ---------------------------------------------------------------- drawing
 
     private fun drawPrediction(canvas: Canvas, b: StrokeBuilder) {
@@ -598,9 +862,8 @@ class InkController(
             for (i in 1 until lassoCount) lassoPath.lineTo(lassoX[i], lassoY[i])
             canvas.drawPath(lassoPath, overlayPaint)
         }
-        if (mode == Mode.ERASE) {
-            canvas.drawCircle(eraserX, eraserY, settings.eraserRadius, overlayPaint)
-        }
+        // No eraser circle: a cursor that follows the pen forces a canvas redraw and a panel update
+        // per pen move, which is what made erasing feel slow.
         canvas.restore()
     }
 
@@ -615,5 +878,10 @@ class InkController(
          * layer) rarely lands on the start of the next stroke.
          */
         const val SESSION_IDLE_MS = 1500L
+        /** Pen held still this long at the start of a stroke = long press. */
+        const val PEN_HOLD_MS = 650L
+        const val HOLD_SLOP_DP = 8f
+        /** Finger holds within this long after pen activity are ignored (palm rejection). */
+        const val PEN_RECENT_MS = 1000L
     }
 }

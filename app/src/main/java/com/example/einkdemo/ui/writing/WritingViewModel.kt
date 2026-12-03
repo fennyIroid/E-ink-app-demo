@@ -16,6 +16,7 @@ import com.example.einkdemo.domain.model.PageContent
 import com.example.einkdemo.domain.model.PageSnapshot
 import com.example.einkdemo.domain.model.SaveResult
 import com.example.einkdemo.domain.model.Stroke
+import com.example.einkdemo.domain.model.TextBox
 import com.example.einkdemo.eink.EinkDisplayAdapter
 import com.example.einkdemo.eink.EinkDisplayMode
 import com.example.einkdemo.recognition.HandwritingRecognizer
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.coroutines.cancellation.CancellationException
+import java.util.UUID
 
 /**
  * State holder for the Writing Pad POC screen.
@@ -96,7 +98,7 @@ class WritingViewModel(
             _events.send(WritingEvent.Message("Could not open notebook: ${e.message}"))
             return
         }
-        editor.reset(content.strokes)
+        editor.reset(content.strokes, content.textBoxes)
         pageVersion = 0
         autoSaver.markClean(content.page.id, 0)
         loadGeneration++
@@ -109,9 +111,13 @@ class WritingViewModel(
                 pageKey = "${content.page.id}#$loadGeneration",
                 background = content.page.background,
                 strokes = editor.strokes,
+                strokesVersion = 0,
                 canUndo = false,
                 canRedo = false,
                 selectedStrokeIds = emptySet(),
+                textBoxes = editor.textBoxes,
+                selectedTextId = null,
+                draftTextBox = null,
                 saveStatus = SaveStatus.Idle,
                 notebooksDialog = null,
             )
@@ -137,7 +143,7 @@ class WritingViewModel(
         val s = _state.value
         val nb = s.notebookId ?: return null
         val page = s.pageId ?: return null
-        return PageSnapshot(nb, page, pageVersion, editor.strokes)
+        return PageSnapshot(nb, page, pageVersion, editor.strokes, editor.textBoxes)
     }
 
     private suspend fun flushCurrentPage() {
@@ -177,6 +183,12 @@ class WritingViewModel(
         _state.update {
             it.copy(
                 strokes = editor.strokes,
+                strokesVersion = pageVersion,
+                textBoxes = editor.textBoxes,
+                // Undo/redo can take away the selected box.
+                selectedTextId = it.selectedTextId?.takeIf { id ->
+                    editor.textBoxes.any { b -> b.id == id } || it.draftTextBox?.id == id
+                },
                 canUndo = editor.canUndo,
                 canRedo = editor.canRedo,
             )
@@ -191,10 +203,12 @@ class WritingViewModel(
         onDocumentChanged()
     }
 
+    override val documentVersion: Long get() = pageVersion
+
     override fun onEraseStarted() = editor.beginErase()
 
-    override fun onEraseHits(ids: List<String>) {
-        if (editor.erase(ids)) onDocumentChanged()
+    override fun onErased(replacements: Map<String, List<Stroke>>) {
+        if (editor.applyErase(replacements)) onDocumentChanged()
     }
 
     override fun onEraseFinished() {
@@ -216,7 +230,7 @@ class WritingViewModel(
         if (editor.redo()) onDocumentChanged()
     }
 
-    fun requestClear() = _state.update { it.copy(showClearConfirm = it.strokes.isNotEmpty()) }
+    fun requestClear() = _state.update { it.copy(showClearConfirm = it.strokes.isNotEmpty() || it.textBoxes.isNotEmpty()) }
     fun dismissClear() = _state.update { it.copy(showClearConfirm = false) }
 
     fun confirmClear() {
@@ -266,6 +280,72 @@ class WritingViewModel(
             if (reading) EinkDisplayMode.READING else EinkDisplayMode.WRITING,
             if (reading) "dialog open" else "canvas focused",
         )
+    }
+
+    // ------------------------------------------------------------------ text boxes
+
+    /** Places [text] as a new text box with its top-left near ([pageX], [pageY]) and selects it. */
+    fun pasteText(text: String, pageX: Float, pageY: Float) {
+        if (text.isBlank() || _state.value.pageId == null) return
+        val box = TextBox.forText(UUID.randomUUID().toString(), text.trimEnd(), pageX, pageY, System.currentTimeMillis())
+        editor.addTextBox(box)
+        onDocumentChanged()
+        _state.update { it.copy(selectedTextId = box.id) }
+    }
+
+    fun selectTextBox(id: String?) {
+        if (id != null && editor.textBoxes.none { it.id == id }) return
+        // Leaving an empty draft discards it (anything typed was committed before this call).
+        _state.update { it.copy(selectedTextId = id, draftTextBox = null) }
+    }
+
+    /** Text tool on empty page: an empty box at ([pageX], [pageY]), selected for typing. */
+    fun startNewTextBox(pageX: Float, pageY: Float): String? {
+        if (_state.value.pageId == null) return null
+        val box = TextBox.forText(UUID.randomUUID().toString(), "", pageX, pageY, System.currentTimeMillis())
+        _state.update { it.copy(selectedTextId = box.id, draftTextBox = box) }
+        return box.id
+    }
+
+    /** Move, resize or text edit of a box. An emptied box is removed. */
+    fun updateTextBox(box: TextBox) {
+        val draft = _state.value.draftTextBox
+        if (draft != null && box.id == draft.id) {
+            if (box.text.isBlank()) {
+                _state.update { it.copy(draftTextBox = box) } // moved/resized, still empty
+            } else {
+                editor.addTextBox(box.copy(modifiedAt = System.currentTimeMillis()))
+                _state.update { it.copy(draftTextBox = null) }
+                onDocumentChanged()
+            }
+            return
+        }
+        if (box.text.isBlank()) {
+            deleteTextBox(box.id)
+            return
+        }
+        val current = editor.textBoxes.firstOrNull { it.id == box.id } ?: return
+        if (current == box.copy(modifiedAt = current.modifiedAt)) return // e.g. a drag that went nowhere
+        if (editor.updateTextBox(box.copy(modifiedAt = System.currentTimeMillis()))) onDocumentChanged()
+    }
+
+    fun deleteTextBox(id: String) {
+        if (_state.value.draftTextBox?.id == id) {
+            _state.update { it.copy(draftTextBox = null, selectedTextId = null) }
+            return
+        }
+        if (editor.removeTextBox(id)) onDocumentChanged()
+        _state.update { if (it.selectedTextId == id) it.copy(selectedTextId = null) else it }
+    }
+
+    /** Copies the box's text (same clipboard hint as converted text). */
+    fun copyTextBox(id: String) {
+        editor.textBoxes.firstOrNull { it.id == id }?.let { _events.trySend(WritingEvent.CopyText(it.text)) }
+    }
+
+    fun cutTextBox(id: String) {
+        copyTextBox(id)
+        deleteTextBox(id)
     }
 
     // ------------------------------------------------------------------ notebooks

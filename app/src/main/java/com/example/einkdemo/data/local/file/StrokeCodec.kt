@@ -3,6 +3,7 @@ package com.example.einkdemo.data.local.file
 import com.example.einkdemo.domain.model.BrushType
 import com.example.einkdemo.domain.model.Stroke
 import com.example.einkdemo.domain.model.StrokePoints
+import com.example.einkdemo.domain.model.TextBox
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -19,7 +20,12 @@ data class PageFileHeader(
     val pageHeight: Float,
 )
 
-data class PageFile(val header: PageFileHeader, val strokes: List<Stroke>, val formatVersion: Int)
+data class PageFile(
+    val header: PageFileHeader,
+    val strokes: List<Stroke>,
+    val formatVersion: Int,
+    val textBoxes: List<TextBox> = emptyList(),
+)
 
 class StrokeFormatException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
@@ -39,19 +45,25 @@ class StrokeFormatException(message: String, cause: Throwable? = null) : IOExcep
  *   float left, top, right, bottom      (bounding area; informational, recomputed on load)
  *   int pointCount
  *   repeat pointCount: float x, y, pressure, tilt, orientation; int timeOffsetMs
+ * int    textBoxCount                   (v2+)
+ * repeat textBoxCount:
+ *   UTF id, int textByteLength, bytes text (UTF-8),
+ *   float x, y, width, height, fontSize, long createdAt, modifiedAt
  * int    END marker                     (detects truncated files)
  * ```
+ * v1 files are identical minus the text box section and load with no text boxes.
  * Pure Kotlin/JVM so it is unit tested without a device. Readers must reject versions newer
  * than [FORMAT_VERSION]; older versions get explicit migration branches in [decode].
  */
 object StrokeCodec {
     const val MAGIC = 0x45494E4B // "EINK"
-    const val FORMAT_VERSION = 1
+    const val FORMAT_VERSION = 2
     private const val END_MARKER = 0x454E4421 // "END!"
     private const val MAX_POINTS = 1_000_000
+    private const val MAX_TEXT_BYTES = 10_000_000
 
     /** Writes to [out] and flushes, but does not close it (AtomicFile needs to sync it). */
-    fun encode(out: OutputStream, header: PageFileHeader, strokes: List<Stroke>) {
+    fun encode(out: OutputStream, header: PageFileHeader, strokes: List<Stroke>, textBoxes: List<TextBox> = emptyList()) {
         val d = DataOutputStream(BufferedOutputStream(out, 64 * 1024))
         d.writeInt(MAGIC)
         d.writeInt(FORMAT_VERSION)
@@ -82,6 +94,21 @@ object StrokeCodec {
                 d.writeFloat(p.orientation[i])
                 d.writeInt(p.timeOffsetMs[i])
             }
+        }
+        d.writeInt(textBoxes.size)
+        for (t in textBoxes) {
+            d.writeUTF(t.id)
+            // Not writeUTF: that is limited to 64 KB, and pasted text can be longer.
+            val bytes = t.text.toByteArray(Charsets.UTF_8)
+            d.writeInt(bytes.size)
+            d.write(bytes)
+            d.writeFloat(t.x)
+            d.writeFloat(t.y)
+            d.writeFloat(t.width)
+            d.writeFloat(t.height)
+            d.writeFloat(t.fontSize)
+            d.writeLong(t.createdAt)
+            d.writeLong(t.modifiedAt)
         }
         d.writeInt(END_MARKER)
         d.flush()
@@ -133,10 +160,30 @@ object StrokeCodec {
                     )
                 )
             }
+            val textBoxes = if (version >= 2) readTextBoxes(d) else emptyList()
             if (d.readInt() != END_MARKER) throw StrokeFormatException("Missing end marker")
-            return PageFile(header, strokes, version)
+            return PageFile(header, strokes, version, textBoxes)
         } catch (e: EOFException) {
             throw StrokeFormatException("Stroke file is truncated", e)
+        }
+    }
+
+    private fun readTextBoxes(d: DataInputStream): List<TextBox> {
+        val count = d.readInt()
+        if (count < 0) throw StrokeFormatException("Negative text box count")
+        return List(count) {
+            val id = d.readUTF()
+            val len = d.readInt()
+            if (len < 0 || len > MAX_TEXT_BYTES) throw StrokeFormatException("Invalid text length $len")
+            val bytes = ByteArray(len).also { d.readFully(it) }
+            TextBox(
+                id = id,
+                text = String(bytes, Charsets.UTF_8),
+                x = d.readFloat(), y = d.readFloat(),
+                width = d.readFloat(), height = d.readFloat(),
+                fontSize = d.readFloat(),
+                createdAt = d.readLong(), modifiedAt = d.readLong(),
+            )
         }
     }
 }

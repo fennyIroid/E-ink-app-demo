@@ -42,10 +42,15 @@ class StrokeRenderer {
             dotPaint.isAntiAlias = value
         }
 
-    fun drawStroke(canvas: Canvas, ink: InkPath) {
+    /**
+     * Draws [ink]. With [clip] (page units), segments entirely outside it are skipped: redrawing a
+     * small area must not cost a full pass over every long stroke crossing it.
+     */
+    fun drawStroke(canvas: Canvas, ink: InkPath, clip: Bounds? = null) {
         val n = ink.pointCount
         if (n == 0) return
         if (ink.brush == BrushType.HIGHLIGHTER) {
+            // One translucent path, so overlaps don't darken; can't be split.
             drawUniformPath(canvas, ink)
             return
         }
@@ -53,8 +58,26 @@ class StrokeRenderer {
             drawDot(canvas, ink)
             return
         }
-        for (i in 1 until n) drawSegment(canvas, ink, i)
-        drawTail(canvas, ink)
+        for (i in 1 until n) {
+            if (clip == null || near(ink, maxOf(0, i - 2), i, clip)) drawSegment(canvas, ink, i)
+        }
+        if (clip == null || near(ink, n - 2, n - 1, clip)) drawTail(canvas, ink)
+    }
+
+    /** Whether points [from]..[to] (with their line width) can touch [clip]. */
+    private fun near(ink: InkPath, from: Int, to: Int, clip: Bounds): Boolean {
+        var l = Float.MAX_VALUE; var t = Float.MAX_VALUE; var r = -Float.MAX_VALUE; var b = -Float.MAX_VALUE
+        var w = 0f
+        for (k in from..to) {
+            val x = ink.x(k); val y = ink.y(k)
+            if (x < l) l = x
+            if (x > r) r = x
+            if (y < t) t = y
+            if (y > b) b = y
+            w = maxOf(w, ink.width(k))
+        }
+        val pad = w / 2f + 1f
+        return l - pad <= clip.right && r + pad >= clip.left && t - pad <= clip.bottom && b + pad >= clip.top
     }
 
     fun drawDot(canvas: Canvas, ink: InkPath) {

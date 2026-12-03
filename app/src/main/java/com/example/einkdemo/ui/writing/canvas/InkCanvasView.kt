@@ -9,6 +9,7 @@ import android.view.View
 import android.widget.FrameLayout
 import com.example.einkdemo.diagnostics.PerformanceMonitor
 import com.example.einkdemo.eink.EinkDisplayAdapter
+import com.example.einkdemo.input.StylusInputAdapter
 import com.example.einkdemo.rendering.RenderMode
 
 /**
@@ -46,9 +47,13 @@ class InkCanvasView(
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(event: MotionEvent): Boolean = controller.input.onTouchEvent(this, event)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        controller.onFingerTouch(event)
+        return controller.input.onTouchEvent(this, event)
+    }
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (StylusInputAdapter.isStylus(event.getToolType(0))) controller.notePenHover()
         controller.input.onHoverEvent(event)
         return super.onHoverEvent(event)
     }

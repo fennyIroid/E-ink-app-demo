@@ -84,6 +84,19 @@ class LiveSegmentBatcher(
     private var eraseRequested = false
     private var eraseGeneration = 0
 
+    /** Builds the eraser patch on demand (null = nothing pending); see [requestPatch]. */
+    var patchSource: (() -> LiveSegment?)? = null
+    private var patchRequested = false
+
+    /**
+     * Eraser output is pending: the patch is pulled from [patchSource] only when a frame is
+     * actually submitted, so eraser moves made while a frame renders merge into one patch.
+     */
+    fun requestPatch() {
+        patchRequested = true
+        flush()
+    }
+
     fun add(segment: LiveSegment) {
         pending.add(segment)
         newestAddedAt = SystemClock.uptimeMillis()
@@ -98,8 +111,16 @@ class LiveSegmentBatcher(
 
     /** Called once per input batch: submit queued ink unless a frame is still rendering. */
     fun flush() {
-        if (pending.isEmpty() && !predictionChanged && !eraseRequested) return
+        if (pending.isEmpty() && !predictionChanged && !eraseRequested && !patchRequested) return
         if (inFlight && SystemClock.uptimeMillis() - inFlightSince < STUCK_FRAME_MS) return
+        if (patchRequested) {
+            patchRequested = false
+            patchSource?.invoke()?.let {
+                pending.add(it)
+                newestAddedAt = SystemClock.uptimeMillis()
+            }
+            if (pending.isEmpty() && !predictionChanged && !eraseRequested) return
+        }
         val batch = if (eraseRequested) eraseBatch() else inkBatch()
         drawnPredictionRect = batch.prediction?.bounds
         predictionChanged = false
@@ -206,6 +227,7 @@ class LiveSegmentBatcher(
         onLayer.clear()
         staleCount = 0
         eraseRequested = false
+        patchRequested = false
         eraseGeneration++
         inFlight = false
     }

@@ -92,6 +92,8 @@ class FrontBufferedInkOverlay(
     override fun clearAfterCommit() = batcher.clearAfterCommit()
     override fun cancelLive() = batcher.cancel()
     override fun warmUp() = batcher.warmUp()
+    override fun setPatchSource(source: () -> LiveSegment?) { batcher.patchSource = source }
+    override fun requestPatch() = batcher.requestPatch()
     override fun setPrediction(prediction: LivePrediction?) = batcher.setPrediction(prediction)
 
     // ---- CanvasFrontBufferedRenderer.Callback (render thread)
@@ -138,7 +140,10 @@ class FrontBufferedInkOverlay(
     }
 
     private fun drawSegment(canvas: Canvas, seg: LiveSegment) {
-        if (seg.isDot) {
+        val patch = seg.patch
+        if (patch != null) {
+            canvas.drawBitmap(patch, seg.sx, seg.sy, null)
+        } else if (seg.isDot) {
             dotPaint.isAntiAlias = seg.antiAlias
             dotPaint.color = seg.color
             canvas.drawCircle(seg.sx, seg.sy, seg.width / 2f, dotPaint)

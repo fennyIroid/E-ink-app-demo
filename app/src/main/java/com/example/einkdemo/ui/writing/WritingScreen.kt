@@ -1,6 +1,7 @@
 package com.example.einkdemo.ui.writing
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
@@ -8,9 +9,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -18,22 +21,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.einkdemo.di.AppContainer
+import com.example.einkdemo.domain.model.EditorTool
 import com.example.einkdemo.ui.writing.canvas.InkCanvasContainer
 import com.example.einkdemo.ui.writing.components.ClearPageDialog
 import com.example.einkdemo.ui.writing.components.DiagnosticsPanel
 import com.example.einkdemo.ui.writing.components.NotebooksDialog
 import com.example.einkdemo.ui.writing.components.RecognitionDialog
+import com.example.einkdemo.ui.writing.components.TextBoxLayer
+import com.example.einkdemo.ui.writing.components.ViewportInfo
 import com.example.einkdemo.ui.writing.components.ToolbarActions
 import com.example.einkdemo.ui.writing.components.WritingToolbar
 
@@ -42,6 +51,34 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var inkHost by remember { mutableStateOf<InkCanvasContainer?>(null) }
+    val clipboard = remember(context) { context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager }
+
+    // Text boxes: canvas geometry, rendered heights (page units, for hit tests), popup, editor.
+    var viewport by remember { mutableStateOf<ViewportInfo?>(null) }
+    val measuredHeights = remember { mutableStateMapOf<String, Float>() }
+    var pasteAt by remember { mutableStateOf<Offset?>(null) }
+    var editingTextId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.selectedTextId) { if (editingTextId != state.selectedTextId) editingTextId = null }
+    val currentState by rememberUpdatedState(state)
+
+    fun textBoxAt(x: Float, y: Float) =
+        currentState.textBoxes.lastOrNull { it.contains(x, y, measuredHeights[it.id] ?: 0f) }
+
+    val onLongPress: (Float, Float) -> Unit = { x, y ->
+        val hit = textBoxAt(x, y)
+        when {
+            hit != null -> viewModel.selectTextBox(hit.id)
+            clipboard.hasText() -> {
+                viewModel.selectTextBox(null)
+                pasteAt = Offset(x, y)
+            }
+            else -> Toast.makeText(
+                context,
+                "Nothing to paste. Convert handwriting to text and tap Copy text first.",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
@@ -49,9 +86,8 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                 is WritingEvent.FullRefresh -> inkHost?.requestFullRefresh(event.reason)
                 is WritingEvent.Message -> Toast.makeText(context, event.text, Toast.LENGTH_LONG).show()
                 is WritingEvent.CopyText -> {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("Recognised handwriting", event.text))
-                    Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Recognised handwriting", event.text))
+                    Toast.makeText(context, "Copied. Long-press on the page to paste it.", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -62,7 +98,11 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
 
     val actions = remember(viewModel) {
         ToolbarActions(
-            onTool = viewModel::selectTool,
+            onTool = { tool ->
+                viewModel.selectTool(tool)
+                // Text tool with a box already selected (e.g. just pasted): start typing in it.
+                if (tool == EditorTool.TEXT) currentState.selectedTextId?.let { editingTextId = it }
+            },
             onThickness = viewModel::setThickness,
             onPressure = viewModel::setPressureEnabled,
             onUndo = viewModel::undo,
@@ -80,7 +120,7 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
         Modifier
             .fillMaxSize()
             .background(Color.White)
-            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
     ) {
         WritingToolbar(
             title = state.notebookTitle,
@@ -101,6 +141,11 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                         InkCanvasContainer(ctx, container.performanceMonitor, container.einkAdapter, state.settings.renderMode)
                             .also {
                                 it.controller.listener = viewModel
+                                it.controller.onViewportChanged = { vp ->
+                                    viewport = ViewportInfo(vp.scale, vp.offsetX, vp.offsetY)
+                                }
+                                it.controller.onLongPress = onLongPress
+                                it.controller.penHoldAllowed = { x, y -> textBoxAt(x, y) != null || clipboard.hasText() }
                                 inkHost = it
                             }
                     },
@@ -110,6 +155,7 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                                 pageKey = state.pageKey,
                                 background = state.background,
                                 strokes = state.strokes,
+                                strokesVersion = state.strokesVersion,
                                 selectedIds = state.selectedStrokeIds,
                                 settings = state.settings,
                             )
@@ -117,8 +163,51 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
                     },
                     onRelease = { view ->
                         view.controller.listener = null
+                        view.controller.onLongPress = null
+                        view.controller.penHoldAllowed = null
+                        view.controller.onViewportChanged = null
                         if (inkHost === view) inkHost = null
                     },
+                )
+            }
+            viewport?.let { vp ->
+                val textTool = state.settings.tool == EditorTool.TEXT
+                TextBoxLayer(
+                    boxes = state.textBoxes + listOfNotNull(state.draftTextBox),
+                    selectedId = state.selectedTextId,
+                    editingId = editingTextId,
+                    viewport = vp,
+                    pasteAt = pasteAt,
+                    textToolActive = textTool,
+                    onPaste = {
+                        val at = pasteAt
+                        pasteAt = null
+                        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)?.coerceToText(context)?.toString()
+                        if (at != null && !text.isNullOrBlank()) viewModel.pasteText(text, at.x, at.y)
+                        else Toast.makeText(context, "Clipboard has no text", Toast.LENGTH_SHORT).show()
+                    },
+                    onDismissPaste = { pasteAt = null },
+                    onBackgroundTap = { x, y ->
+                        val hadSelection = currentState.selectedTextId != null
+                        val hit = textBoxAt(x, y)
+                        when {
+                            // Text tool: tap a box to edit it, even while another one is open.
+                            textTool && hit != null -> {
+                                viewModel.selectTextBox(hit.id)
+                                editingTextId = hit.id
+                            }
+                            hadSelection -> viewModel.selectTextBox(null)
+                            textTool -> viewModel.startNewTextBox(x, y)?.let { editingTextId = it }
+                        }
+                    },
+                    onStartEdit = { editingTextId = it },
+                    onEndEdit = { editingTextId = null },
+                    onUpdate = viewModel::updateTextBox,
+                    onCut = viewModel::cutTextBox,
+                    onCopy = viewModel::copyTextBox,
+                    onDelete = viewModel::deleteTextBox,
+                    onMeasured = { id, h -> if (measuredHeights[id] != h) measuredHeights[id] = h },
                 )
             }
             if (state.isLoading) {
@@ -146,7 +235,7 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
     }
 
     if (state.showClearConfirm) {
-        ClearPageDialog(state.strokes.size, viewModel::confirmClear, viewModel::dismissClear)
+        ClearPageDialog(state.strokes.size, state.textBoxes.size, viewModel::confirmClear, viewModel::dismissClear)
     }
     if (state.recognition != RecognitionUiState.Hidden) {
         RecognitionDialog(
@@ -168,3 +257,9 @@ fun WritingScreen(viewModel: WritingViewModel, container: AppContainer) {
         )
     }
 }
+
+private fun ClipboardManager.hasText(): Boolean =
+    // Only the description: reading the clip itself shows the system "pasted" notice.
+    hasPrimaryClip() && primaryClipDescription?.let {
+        it.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) || it.hasMimeType("text/*")
+    } == true

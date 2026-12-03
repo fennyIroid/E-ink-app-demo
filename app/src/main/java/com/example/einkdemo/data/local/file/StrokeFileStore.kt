@@ -2,6 +2,7 @@ package com.example.einkdemo.data.local.file
 
 import android.util.AtomicFile
 import com.example.einkdemo.domain.model.Stroke
+import com.example.einkdemo.domain.model.TextBox
 import java.io.File
 import java.io.FileNotFoundException
 
@@ -17,13 +18,13 @@ class StrokeFileStore(private val rootDir: File) {
         File(File(rootDir, notebookId), "$pageId.ink")
 
     /** @return size in bytes of the written file. */
-    fun write(header: PageFileHeader, strokes: List<Stroke>): Long {
+    fun write(header: PageFileHeader, strokes: List<Stroke>, textBoxes: List<TextBox> = emptyList()): Long {
         val file = pageFile(header.notebookId, header.pageId)
         file.parentFile?.mkdirs()
         val atomic = AtomicFile(file)
         val out = atomic.startWrite()
         try {
-            StrokeCodec.encode(out, header, strokes)
+            StrokeCodec.encode(out, header, strokes, textBoxes)
             atomic.finishWrite(out)
         } catch (t: Throwable) {
             atomic.failWrite(out)

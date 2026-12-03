@@ -1,78 +1,101 @@
 package com.example.einkdemo.domain.engine
 
 import com.example.einkdemo.domain.model.Stroke
+import com.example.einkdemo.domain.model.TextBox
 
 /**
  * Owns the stroke list of the open page and its undo/redo history.
  *
  * Every mutation is a reversible [EditCommand]; the eraser modifies stroke data (it never paints
- * white over ink), so erasing can be undone exactly like writing.
+ * white over ink: touched strokes are cut into the pieces left outside the eraser), so erasing can be undone exactly like writing.
  */
 class PageEditor(private val maxHistory: Int = 300) {
 
     var strokes: List<Stroke> = emptyList()
         private set
 
+    /** Typed text on the page; shares the undo history with the ink. */
+    var textBoxes: List<TextBox> = emptyList()
+        private set
+
     private val undoStack = ArrayDeque<EditCommand>()
     private val redoStack = ArrayDeque<EditCommand>()
 
-    // An eraser gesture is one undoable command even though strokes disappear one by one.
-    private var eraseSession: MutableList<IndexedStroke>? = null
+    // An eraser gesture is one undoable command even though strokes change one by one:
+    // the list before the gesture's first change (null = no gesture or nothing changed yet).
+    private var eraseSession = false
+    private var beforeErase: List<Stroke>? = null
 
     val canUndo: Boolean get() = undoStack.isNotEmpty()
     val canRedo: Boolean get() = redoStack.isNotEmpty()
 
-    fun reset(initial: List<Stroke>) {
+    fun reset(initial: List<Stroke>, initialText: List<TextBox> = emptyList()) {
         strokes = initial.toList()
+        textBoxes = initialText.toList()
         undoStack.clear()
         redoStack.clear()
-        eraseSession = null
+        eraseSession = false
+        beforeErase = null
     }
 
     fun addStroke(stroke: Stroke) = execute(EditCommand.AddStroke(stroke))
 
     fun beginErase() {
         endErase()
-        eraseSession = ArrayList()
+        eraseSession = true
     }
 
-    /** Removes [ids] immediately (live feedback). @return true when anything was removed. */
-    fun erase(ids: Collection<String>): Boolean {
-        if (ids.isEmpty()) return false
-        val idSet = ids.toHashSet()
-        val removed = ArrayList<IndexedStroke>()
-        val remaining = ArrayList<Stroke>(strokes.size)
-        // Indices are recorded relative to the list at the moment of removal, and reverted
-        // in reverse order, which restores the exact original z-order.
-        var shift = 0
-        strokes.forEachIndexed { index, stroke ->
-            if (stroke.id in idSet) {
-                removed.add(IndexedStroke(index - shift, stroke))
-                shift++
-            } else {
-                remaining.add(stroke)
-            }
+    /** Removes [ids] whole. @return true when anything was removed. */
+    fun erase(ids: Collection<String>): Boolean = applyErase(ids.associateWith { emptyList() })
+
+    /**
+     * Replaces each stroke id in [replacements] by its remaining pieces, in place (z-order kept);
+     * an empty list removes the stroke. @return true when anything changed.
+     */
+    fun applyErase(replacements: Map<String, List<Stroke>>): Boolean {
+        if (replacements.isEmpty() || strokes.none { it.id in replacements }) return false
+        val before = strokes
+        val result = ArrayList<Stroke>(strokes.size + replacements.size)
+        for (s in strokes) {
+            val pieces = replacements[s.id]
+            if (pieces == null) result.add(s) else result.addAll(pieces)
         }
-        if (removed.isEmpty()) return false
-        strokes = remaining
-        val session = eraseSession
-        if (session != null) {
-            session.addAll(removed)
+        strokes = result
+        if (eraseSession) {
+            if (beforeErase == null) beforeErase = before
         } else {
-            pushHistory(EditCommand.RemoveStrokes(removed))
+            pushHistory(EditCommand.ReplaceStrokes(before, result))
         }
         return true
     }
 
     fun endErase() {
-        val session = eraseSession ?: return
-        eraseSession = null
-        if (session.isNotEmpty()) pushHistory(EditCommand.RemoveStrokes(session.toList()))
+        val before = beforeErase
+        eraseSession = false
+        beforeErase = null
+        if (before != null) pushHistory(EditCommand.ReplaceStrokes(before, strokes))
     }
 
     fun clear(): Boolean {
-        if (strokes.isEmpty()) return false
-        execute(EditCommand.ClearPage(strokes))
+        if (strokes.isEmpty() && textBoxes.isEmpty()) return false
+        execute(EditCommand.ClearPage(strokes, textBoxes))
+        return true
+    }
+
+    fun addTextBox(box: TextBox) = execute(EditCommand.AddText(box))
+
+    /** Replaces the box with the same id (move, resize, edit). @return false if unknown or unchanged. */
+    fun updateTextBox(box: TextBox): Boolean {
+        val before = textBoxes.firstOrNull { it.id == box.id } ?: return false
+        if (before == box) return false
+        execute(EditCommand.UpdateText(before, box))
+        return true
+    }
+
+    fun removeTextBox(id: String): Boolean {
+        val index = textBoxes.indexOfFirst { it.id == id }
+        if (index < 0) return false
+        execute(EditCommand.RemoveText(textBoxes[index], index))
         return true
     }
 
@@ -80,6 +103,7 @@ class PageEditor(private val maxHistory: Int = 300) {
         endErase()
         val cmd = undoStack.removeLastOrNull() ?: return false
         strokes = cmd.revert(strokes)
+        textBoxes = cmd.revertText(textBoxes)
         redoStack.addLast(cmd)
         return true
     }
@@ -88,6 +112,7 @@ class PageEditor(private val maxHistory: Int = 300) {
         endErase()
         val cmd = redoStack.removeLastOrNull() ?: return false
         strokes = cmd.apply(strokes)
+        textBoxes = cmd.applyText(textBoxes)
         undoStack.addLast(cmd)
         return true
     }
@@ -95,6 +120,7 @@ class PageEditor(private val maxHistory: Int = 300) {
     private fun execute(cmd: EditCommand) {
         endErase()
         strokes = cmd.apply(strokes)
+        textBoxes = cmd.applyText(textBoxes)
         pushHistory(cmd)
     }
 
@@ -105,35 +131,45 @@ class PageEditor(private val maxHistory: Int = 300) {
     }
 }
 
-data class IndexedStroke(val index: Int, val stroke: Stroke)
-
 sealed interface EditCommand {
-    fun apply(list: List<Stroke>): List<Stroke>
-    fun revert(list: List<Stroke>): List<Stroke>
+    // Ink commands leave text alone and vice versa; returning the same list instance tells the
+    // canvas nothing needs redrawing.
+    fun apply(list: List<Stroke>): List<Stroke> = list
+    fun revert(list: List<Stroke>): List<Stroke> = list
+    fun applyText(list: List<TextBox>): List<TextBox> = list
+    fun revertText(list: List<TextBox>): List<TextBox> = list
 
     data class AddStroke(val stroke: Stroke) : EditCommand {
         override fun apply(list: List<Stroke>) = list + stroke
         override fun revert(list: List<Stroke>) = list.filterNot { it.id == stroke.id }
     }
 
-    /** [removed] is in removal order, each index relative to the list at that moment. */
-    data class RemoveStrokes(val removed: List<IndexedStroke>) : EditCommand {
-        override fun apply(list: List<Stroke>): List<Stroke> {
-            val ids = removed.mapTo(HashSet()) { it.stroke.id }
-            return list.filterNot { it.id in ids }
-        }
-
-        override fun revert(list: List<Stroke>): List<Stroke> {
-            val result = list.toMutableList()
-            for (item in removed.asReversed()) {
-                result.add(item.index.coerceIn(0, result.size), item.stroke)
-            }
-            return result
-        }
+    /** A whole-list change (an eraser gesture); history is linear, so snapshots are exact. */
+    class ReplaceStrokes(val before: List<Stroke>, val after: List<Stroke>) : EditCommand {
+        override fun apply(list: List<Stroke>) = after
+        override fun revert(list: List<Stroke>) = before
     }
 
-    data class ClearPage(val previous: List<Stroke>) : EditCommand {
-        override fun apply(list: List<Stroke>) = emptyList<Stroke>()
-        override fun revert(list: List<Stroke>) = previous + list
+    data class ClearPage(val previous: List<Stroke>, val previousText: List<TextBox> = emptyList()) : EditCommand {
+        override fun apply(list: List<Stroke>) = if (previous.isEmpty()) list else emptyList()
+        override fun revert(list: List<Stroke>) = if (previous.isEmpty()) list else previous + list
+        override fun applyText(list: List<TextBox>) = if (previousText.isEmpty()) list else emptyList()
+        override fun revertText(list: List<TextBox>) = if (previousText.isEmpty()) list else previousText + list
+    }
+
+    data class AddText(val box: TextBox) : EditCommand {
+        override fun applyText(list: List<TextBox>) = list + box
+        override fun revertText(list: List<TextBox>) = list.filterNot { it.id == box.id }
+    }
+
+    data class UpdateText(val before: TextBox, val after: TextBox) : EditCommand {
+        override fun applyText(list: List<TextBox>) = list.map { if (it.id == before.id) after else it }
+        override fun revertText(list: List<TextBox>) = list.map { if (it.id == after.id) before else it }
+    }
+
+    data class RemoveText(val box: TextBox, val index: Int) : EditCommand {
+        override fun applyText(list: List<TextBox>) = list.filterNot { it.id == box.id }
+        override fun revertText(list: List<TextBox>) =
+            list.toMutableList().apply { add(index.coerceIn(0, size), box) }
     }
 }

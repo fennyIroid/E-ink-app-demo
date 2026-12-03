@@ -16,6 +16,7 @@ import com.example.einkdemo.domain.model.PageSnapshot
 import com.example.einkdemo.domain.model.PageSpec
 import com.example.einkdemo.domain.model.SaveResult
 import com.example.einkdemo.domain.model.Stroke
+import com.example.einkdemo.domain.model.TextBox
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -59,6 +60,7 @@ class LocalNotebookRepository(
         val bytes = files.write(
             PageFileHeader(snapshot.notebookId, snapshot.pageId, PageSpec.WIDTH, PageSpec.HEIGHT),
             snapshot.strokes,
+            snapshot.textBoxes,
         )
         val now = System.currentTimeMillis()
         pages.updateStats(snapshot.pageId, snapshot.strokes.size, StrokeCodec.FORMAT_VERSION, now)
@@ -71,15 +73,18 @@ class LocalNotebookRepository(
         notebooks.markOpened(entity.id, now)
         val page = pages.firstPage(entity.id) ?: newPage(entity.id, now).also { pages.insert(it) }
         var warning: String? = null
+        var textBoxes: List<TextBox> = emptyList()
         val strokes: List<Stroke> = try {
-            files.read(entity.id, page.id)?.strokes ?: emptyList()
+            val file = files.read(entity.id, page.id)
+            textBoxes = file?.textBoxes ?: emptyList()
+            file?.strokes ?: emptyList()
         } catch (e: IOException) {
             val kept = files.quarantine(entity.id, page.id)
             warning = "Saved handwriting could not be read (${e.message}). " +
                 (kept?.let { "Original kept as ${it.name}." } ?: "")
             emptyList()
         }
-        return PageContent(entity.copy(lastOpenedAt = now).toDomain(), page.toDomain(), strokes, warning)
+        return PageContent(entity.copy(lastOpenedAt = now).toDomain(), page.toDomain(), strokes, warning, textBoxes)
     }
 
     private suspend fun create(title: String?): PageContent {

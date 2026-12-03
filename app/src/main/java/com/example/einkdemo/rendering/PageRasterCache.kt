@@ -64,7 +64,7 @@ class PageRasterCache(
         c.drawColor(Color.WHITE)
         c.concat(viewport.pageToView)
         backgroundRenderer.draw(c, background, viewport.scale)
-        for (s in strokes) if (s.bounds.intersects(region)) strokeRenderer.drawStroke(c, s)
+        for (s in strokes) if (s.bounds.intersects(region)) strokeRenderer.drawStroke(c, s, region)
         c.restore()
         return dirty
     }

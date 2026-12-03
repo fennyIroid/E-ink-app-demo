@@ -17,7 +17,9 @@ enum class EditorTool(val label: String, val brush: BrushType?) {
     PENCIL("Pencil", BrushType.PENCIL),
     HIGHLIGHTER("Marker", BrushType.HIGHLIGHTER),
     ERASER("Eraser", null),
-    LASSO("Select", null);
+    LASSO("Select", null),
+    /** Tap the page to type a new text box, or tap an existing one to edit it. */
+    TEXT("Text", null);
 
     val isDrawingTool: Boolean get() = brush != null
 }
