@@ -38,7 +38,7 @@ class FrontBufferedInkOverlay(
     private val batcher = LiveSegmentBatcher(
         perf,
         submit = { renderer?.renderFrontBufferedLayer(it) },
-        clearRenderer = { renderer?.clear() },
+        afterNextWindowFrame = { viewTreeObserver.registerFrameCommitCallback(it) },
     )
 
     // Render-thread only.
@@ -91,6 +91,7 @@ class FrontBufferedInkOverlay(
     override fun flush() = batcher.flush()
     override fun clearAfterCommit() = batcher.clearAfterCommit()
     override fun cancelLive() = batcher.cancel()
+    override fun warmUp() = batcher.warmUp()
     override fun setPrediction(prediction: LivePrediction?) = batcher.setPrediction(prediction)
 
     // ---- CanvasFrontBufferedRenderer.Callback (render thread)

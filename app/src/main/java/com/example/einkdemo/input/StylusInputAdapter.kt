@@ -38,6 +38,8 @@ class StylusInputAdapter(
         fun onPrediction(xs: FloatArray, ys: FloatArray, count: Int)
         /** The raw event behind a stroke phase, for renderers that consume MotionEvents directly. */
         fun onRawEvent(event: MotionEvent, pointerId: Int, phase: RawPhase)
+        /** The pen came into hover range: writing is about to start (~100+ ms ahead). */
+        fun onPenNear()
     }
 
     enum class RawPhase { DOWN, MOVE, UP }
@@ -90,7 +92,9 @@ class StylusInputAdapter(
     }
 
     fun onHoverEvent(event: MotionEvent) {
-        if (isStylus(event.getToolType(0))) perf.onHover()
+        if (!isStylus(event.getToolType(0))) return
+        perf.onHover()
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_ENTER && !isStrokeActive) callback.onPenNear()
     }
 
     private fun handleDown(view: View, event: MotionEvent, index: Int) {

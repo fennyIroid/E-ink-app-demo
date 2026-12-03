@@ -20,7 +20,10 @@ object FrontBufferDamage {
 
     private const val PAD_PX = 3f
 
-    /** Bounding box of everything [batch] draws, in buffer pixels, or null when nothing is drawn. */
+    /**
+     * Bounding box of everything [batch] draws, in buffer pixels. A batch that draws nothing (a
+     * warm-up frame) gets one pixel: no damage region would mean the whole layer changed.
+     */
     fun bounds(batch: LiveBatch, bufferWidth: Int, bufferHeight: Int): Rect? {
         val r = RectF()
         var any = false
@@ -34,7 +37,7 @@ object FrontBufferDamage {
                 maxOf(s.sx, s.cx, s.ex) + h, maxOf(s.sy, s.cy, s.ey) + h)
         }
         batch.prediction?.bounds?.let { add(it.left, it.top, it.right, it.bottom) }
-        if (!any) return null
+        if (!any) return Rect(0, 0, 1, 1)
         val out = Rect(
             floor(r.left - PAD_PX).toInt().coerceAtLeast(0),
             floor(r.top - PAD_PX).toInt().coerceAtLeast(0),

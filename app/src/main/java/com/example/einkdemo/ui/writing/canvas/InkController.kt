@@ -79,11 +79,18 @@ class InkController(
         /** Committed ink is now in the main view: clear the overlay once it has been drawn. */
         fun clearAfterCommit()
         fun cancelLive()
+        /** Pen approaching: wake the render pipeline before the first ink. */
+        fun warmUp()
     }
 
     var listener: InkCanvasListener? = null
     val input = StylusInputAdapter(this, perf, density)
     val viewport = PageViewport()
+
+    init {
+        CpuBoost.init(host.view.context)
+        perf.log("CPU boost hints: ${if (CpuBoost.isAvailable) "on" else "unavailable"}")
+    }
 
     private val renderer = StrokeRenderer()
     private val cache = PageRasterCache(renderer, PageBackgroundRenderer())
@@ -273,6 +280,7 @@ class InkController(
         } else {
             endWritingSession("tool ${mode.name.lowercase()}")
         }
+        CpuBoost.boost()
         eink.onPenDown(host)
         perf.onStrokeStarted(
             tool = if (mode == Mode.ERASE) "eraser" else settings.tool.name.lowercase(),
@@ -364,6 +372,12 @@ class InkController(
             py[i + 2] = ys[i]
         }
         return LivePrediction(px, py, b.width(b.size - 1) * viewport.scale, b.color, renderer.antiAlias)
+    }
+
+    override fun onPenNear() {
+        if (pageKey == null) return
+        CpuBoost.boost()
+        host.frontBuffer?.warmUp()
     }
 
     override fun onRawEvent(event: MotionEvent, pointerId: Int, phase: StylusInputAdapter.RawPhase) {
@@ -595,7 +609,11 @@ class InkController(
         const val LARGE_CHANGE_FRACTION = 0.5f
         /** Opaque stand-in for the translucent highlighter in the incremental front buffer. */
         const val LIVE_HIGHLIGHTER_COLOR = 0xFFC8C8C8.toInt()
-        /** Pen-up pause after which the canvas view takes over the session's strokes. */
-        const val SESSION_IDLE_MS = 700L
+        /**
+         * Pen-up pause after which the canvas view takes over the session's strokes. Longer than
+         * the pauses of slow writing, so the sync (a canvas redraw plus an erase frame on the live
+         * layer) rarely lands on the start of the next stroke.
+         */
+        const val SESSION_IDLE_MS = 1500L
     }
 }

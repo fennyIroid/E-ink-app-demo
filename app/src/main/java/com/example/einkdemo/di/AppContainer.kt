@@ -21,7 +21,7 @@ import java.io.File
  * Manual dependency container (keeps the POC free of a DI framework).
  * Hardware-specific pieces (E-Ink adapter, recogniser) are swapped here only.
  */
-class AppContainer(context: Context) {
+class  AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
     /** Outlives screens, so in-flight saves complete even if the activity is destroyed. */
